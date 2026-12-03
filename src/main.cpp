@@ -5,9 +5,12 @@
 // buttons and touch screen. The web portal runs in its own task on core 0.
 //
 // With an album selected and an SD card fitted, the album is stored on the
-// card instead (sd_cache.h) and played from there. Once every photo is stored
-// and nobody is using the portal, WiFi goes off and the chip light-sleeps
-// between photos. BOOT: press to come back online, hold to shut down.
+// card instead (sd_cache.h) and played from there, with the frame online and
+// the portal up. Power saver is a manual switch, off after every power-on or
+// reset: BOOT (or the portal) turns it on, and then WiFi goes off and the
+// chip deep-sleeps between photos, coming online only for scheduled album
+// checks; BOOT again turns it off. BOOT: tap to toggle the power saver,
+// double-tap for the battery, hold to shut down.
 
 #include <Arduino.h>
 #include <ESPmDNS.h>
@@ -119,52 +122,123 @@ Press pollButton(Button& b, uint32_t longMs) {
 }
 
 uint32_t gLastTouchPoll = 0;
-uint32_t gTouchReleasedAt = 0;
-bool gTouchDown = false;
-bool gTouchCandidate = false;  // pressed on the previous poll; a tap needs two in a row
-bool gTouchCalibrated = false;
+uint32_t gTouchSeenAt = 0;      // last poll that found a finger
+bool gTouchDown = false;        // a tap has fired and the finger hasn't lifted since
+bool gTouchCandidate = false;   // pressed on the previous poll; a tap needs two in a row
+bool gTouchCalibrated = false;  // a calibration from the portal is in use (else the board default)
+uint16_t gTouchCal[5];          // TFT_eSPI calibration layout, see AppConfig::touchCal
+uint8_t gTouchCalRot = 0;       // rotation gTouchCal was made at
 
-// Uncalibrated press check. A bad read on the shared SPI bus gives a pressure
-// of 4095 or more (the second pressure sample reads 0) and coordinates at the
-// rails; a finger gives neither.
-bool rawTouchPressed() {
-  const uint16_t z = tft.getTouchRawZ();
-  if (z <= 600 || z >= 4095) return false;
-  uint16_t x = 0, y = 0;
-  tft.getTouchRaw(&x, &y);
-  return x > 50 && x < 4045 && y > 50 && y < 4045;
+// The calibration from the settings, or the board's default without one.
+void loadTouchCal(const AppConfig& c) {
+  gTouchCalibrated = c.touchCalValid && c.touchCal[1] && c.touchCal[3];
+  memcpy(gTouchCal, gTouchCalibrated ? c.touchCal : board::kTouchDefaultCal, sizeof(gTouchCal));
+  // Untagged: saved by older firmware, which threw it away on every
+  // orientation change, so it belongs to the current one.
+  gTouchCalRot = (gTouchCal[4] & config::kTouchCalTagged) ? (gTouchCal[4] >> 4) & 3 : c.rotation & 3;
 }
 
-// Left third = previous, middle = pause, right third = next. Without a
-// calibration any tap means "next".
+// Raw XPT2046 reading to a point on screen in the current rotation. The
+// calibration maps raw values to the screen as it was at its own rotation;
+// that point is turned into the portrait frame and from there into the
+// current one. TFT_eSPI's getTouch() can't do this (its mapping ignores the
+// rotation, so a calibration only fits the orientation it was made in) and
+// it drops touches just outside the calibrated edges; here they clamp instead.
+// Rotation r is r quarter turns from portrait in the same direction on both
+// panels (the ST7796 and ST7789 MADCTL tables change the same bits per step).
+void touchToScreen(uint16_t rx, uint16_t ry, int& sx, int& sy) {
+  const int w0 = TFT_WIDTH, h0 = TFT_HEIGHT;  // portrait size
+  const bool odd = gTouchCalRot & 1;
+  const int wc = odd ? h0 : w0, hc = odd ? w0 : h0;  // screen size at the calibration's rotation
+  const uint16_t f = gTouchCal[4];
+  const int a = (f & 1) ? ry : rx, b = (f & 1) ? rx : ry;  // bit 0: raw axes swapped
+  int x = constrain((a - (int)gTouchCal[0]) * wc / (int)gTouchCal[1], 0, wc - 1);
+  int y = constrain((b - (int)gTouchCal[2]) * hc / (int)gTouchCal[3], 0, hc - 1);
+  if (f & 2) x = wc - 1 - x;
+  if (f & 4) y = hc - 1 - y;
+  int u, v;  // portrait
+  switch (gTouchCalRot) {
+    case 0: u = x, v = y; break;
+    case 1: u = w0 - 1 - y, v = x; break;
+    case 2: u = w0 - 1 - x, v = h0 - 1 - y; break;
+    default: u = y, v = h0 - 1 - x; break;
+  }
+  switch (tft.getRotation() & 3) {
+    case 0: sx = u, sy = v; break;
+    case 1: sx = v, sy = w0 - 1 - u; break;
+    case 2: sx = w0 - 1 - u, sy = h0 - 1 - v; break;
+    default: sx = h0 - 1 - v, sy = u; break;
+  }
+}
+
+// A finger on the screen, and where (raw). A bad read on the shared SPI bus
+// gives a pressure of 4095 or more (the second pressure sample reads 0) and
+// coordinates at the rails; a finger gives neither. Three samples close
+// together, with the pressure still there afterwards, so a finger that is
+// just landing or lifting doesn't give a stray position.
+bool readTouch(uint16_t& rx, uint16_t& ry) {
+  uint16_t z = tft.getTouchRawZ();
+  if (z <= 600 || z >= 4095) return false;
+  uint32_t sumX = 0, sumY = 0;
+  uint16_t minX = 4095, maxX = 0, minY = 4095, maxY = 0;
+  for (int i = 0; i < 3; i++) {
+    uint16_t x = 0, y = 0;
+    tft.getTouchRaw(&x, &y);
+    if (x <= 50 || x >= 4045 || y <= 50 || y >= 4045) return false;
+    sumX += x, sumY += y;
+    minX = min(minX, x), maxX = max(maxX, x), minY = min(minY, y), maxY = max(maxY, y);
+  }
+  if (maxX - minX > 150 || maxY - minY > 150) return false;
+  z = tft.getTouchRawZ();
+  if (z <= 600 || z >= 4095) return false;
+  rx = sumX / 3;
+  ry = sumY / 3;
+  return true;
+}
+
+enum class TouchZone { Prev, Pause, Next };
+
+// Left third = previous, middle = pause, right third = next. Logs each tap so
+// a board whose default mapping is the wrong way round is easy to spot.
+TouchZone touchZone(uint16_t rx, uint16_t ry, const char* why) {
+  int x = 0, y = 0;
+  touchToScreen(rx, ry, x, y);
+  const int w = tft.width();
+  const TouchZone z = x < w / 3 ? TouchZone::Prev : x >= w * 2 / 3 ? TouchZone::Next : TouchZone::Pause;
+  static const char* const kNames[] = {"prev", "pause", "next"};
+  Serial.printf("[touch] %s raw %u,%u -> x %d/%d y %d (rot %u, %s cal) %s\n", why, rx, ry, x, w, y,
+                tft.getRotation(), gTouchCalibrated ? "saved" : "default", kNames[(int)z]);
+  return z;
+}
+
+// Fires once when a finger lands (two polls in a row, so a single noisy
+// reading isn't a tap) and not again until it has been off the screen for a
+// moment. Resistive panels drop out briefly under a resting finger; without
+// that wait each dropout would count as a new tap.
 void pollTouch() {
+  constexpr uint32_t kPollMs = 40, kLiftMs = 120;
   const uint32_t now = millis();
-  if (now - gLastTouchPoll < 80) return;
+  if (now - gLastTouchPoll < kPollMs) return;
   gLastTouchPoll = now;
 
-  uint16_t x = 0, y = 0;
-  bool pressed = gTouchCalibrated ? tft.getTouch(&x, &y) : rawTouchPressed();
-  if (!pressed) {
-    if (gTouchDown) gTouchReleasedAt = now;
-    gTouchDown = gTouchCandidate = false;
+  uint16_t rx = 0, ry = 0;
+  if (!readTouch(rx, ry)) {
+    gTouchCandidate = false;
+    if (gTouchDown && now - gTouchSeenAt >= kLiftMs) gTouchDown = false;
     return;
   }
-  gLastInputAt = now;
-  if (!gTouchCandidate) {  // a single noisy reading isn't a tap
+  gLastInputAt = gTouchSeenAt = now;
+  if (!gTouchCandidate) {
     gTouchCandidate = true;
     return;
   }
-  if (gTouchDown || now - gTouchReleasedAt < 150) return;
+  if (gTouchDown) return;  // still the same press
   gTouchDown = true;
 
-  if (!gTouchCalibrated) {
-    state::post(state::Cmd::Next);
-  } else if (x < tft.width() / 3) {
-    state::post(state::Cmd::Prev);
-  } else if (x > tft.width() * 2 / 3) {
-    state::post(state::Cmd::Next);
-  } else {
-    state::post(state::Cmd::TogglePause);
+  switch (touchZone(rx, ry, "tap")) {
+    case TouchZone::Prev: state::post(state::Cmd::Prev); break;
+    case TouchZone::Next: state::post(state::Cmd::Next); break;
+    case TouchZone::Pause: state::post(state::Cmd::TogglePause); break;
   }
 }
 
@@ -232,7 +306,19 @@ uint32_t gApStartedAt = 0;
 String gApName;
 bool gOffline = false;      // WiFi switched off to save power
 uint32_t gOnlineSince = 0;  // when BOOT last brought the frame online
+uint32_t gOnlineTriedAt = 0;  // the last try to join the WiFi (0 = none since start)
+// Power saver off but offline (WiFi out of reach), the WiFi is tried again
+// after this long, doubling after each miss up to kRetryMaxMs: each try
+// blocks the slideshow while it connects.
+constexpr uint32_t kRetryMs = 120000, kRetryMaxMs = 900000;
+uint32_t gRetryMs = kRetryMs;
 bool gUserOnline = false;   // online because BOOT was pressed (not just to check the album)
+// Power saver off, a WiFi drop is ridden out this long (the station
+// reconnects by itself) before the frame counts it as lost and goes offline,
+// which then means a full reconnect and album check. Drops of a few seconds
+// are common, not least the frame's own roaming (maybeRoam()).
+constexpr uint32_t kWifiLostMs = 60000;
+uint32_t gWifiDownAt = 0;  // when the connection dropped (0 = connected)
 
 void startMdns(const AppConfig& cfg) {
   if (MDNS.begin(cfg.hostname.c_str())) MDNS.addService("http", "tcp", 80);
@@ -304,6 +390,9 @@ bool connectStation(const AppConfig& cfg, bool quiet = false) {
 uint32_t gLastRoamCheck = 0;
 void maybeRoam(const AppConfig& cfg) {
   if (millis() - gLastRoamCheck < kRoamCheckMs) return;
+  // The portal's network list shares the one set of scan results; scanning
+  // here while it reads them frees them under it. Try again later.
+  if (portal::lastActivity() && since(portal::lastActivity()) < kPortalIdleMs) return;
   gLastRoamCheck = millis();
   const int rssi = WiFi.RSSI();
   if (rssi > kRoamWeakRssi) return;
@@ -368,6 +457,48 @@ void showMessageOnce(const String& title, const String& l1 = "", const String& l
   gScreenMessage = key;
   gLoadingShown = false;
   ui::message(title, l1, l2, "", color);
+}
+
+// ------------------------------------------------- power saver switch ----
+// Power saver is the user's choice, never automatic: off from power-on, BOOT
+// turns it on and the next BOOT turns it off. While it is off the frame stays
+// online with the portal up. In RTC memory, so it lasts through the deep
+// sleeps the saver takes; setup() clears it on any other start.
+RTC_DATA_ATTR bool gSaverOn = false;
+
+// The charge bar along the top while on USB. -1: not drawn.
+int gChargeBarPct = -1;
+
+bool chargeBarWanted(int& pct) {
+  if (!board::kHasBattery) return false;
+  const power::Battery b = power::battery();
+  pct = b.percent;
+  return b.usb && b.percent >= 0;
+}
+
+// The IP in the bottom-right corner while online. 0: not drawn.
+uint32_t gIpShown = 0;
+
+// Only while the portal can actually be opened at that address: joined to
+// the WiFi with an address, and the web server running. A number, so the
+// check every time round the loop allocates nothing.
+uint32_t ipWanted() {
+  if (gOffline || gApMode || !portal::running() || WiFi.status() != WL_CONNECTED) return 0;
+  return (uint32_t)WiFi.localIP();
+}
+
+String ipText(uint32_t ip) { return ip ? IPAddress(ip).toString() : String(); }
+
+// A photo was just drawn over the whole screen: put the overlays back on top.
+void overlaysAfterPhoto() {
+  int pct;
+  gChargeBarPct = -1;
+  if (chargeBarWanted(pct)) {
+    ui::chargeBar(pct);
+    gChargeBarPct = pct;
+  }
+  gIpShown = ipWanted();
+  ui::cornerLabel(ipText(gIpShown));
 }
 
 // Neutral placeholder while nothing has been shown yet; details are in the portal.
@@ -454,6 +585,7 @@ void finishShowing(const Asset& a, bool fromBuffer) {
   }
   if (gCfg.showDate) ui::caption(ui::formatDate(a.date));
   ui::pausedBadge(gPaused);
+  overlaysAfterPhoto();
   state::setShowing(a.id, a.date);
   gFailures = 0;
   gNextAt = millis() + gCfg.intervalSec * 1000UL;
@@ -537,9 +669,9 @@ void retryPrefetch() {
   prefetchNext();
 }
 
-// step: +1 next, -1 previous, 0 redraw the current photo. `requested`: the
-// user asked for it, so say so on screen if the photo still has to download.
-void advance(int step, bool requested = false) {
+// One step of advance(). Returns true when the photo failed cheaply and the
+// next one should be tried straight away.
+bool advanceOnce(int step, bool requested) {
   gShowingPattern = false;
 
   // Fast path: the next photo is already decoded.
@@ -549,23 +681,24 @@ void advance(int step, bool requested = false) {
     pushHistory(gReady);
     finishShowing(gReady, true);
     prefetchNext();
-    return;
+    return false;
   }
 
   Asset asset;
   bool fresh = false;
+  const size_t prevBack = gBack;
   if (step < 0) {
-    if (gBack + 1 >= gHistory.size()) return;  // nothing older
+    if (gBack + 1 >= gHistory.size()) return false;  // nothing older
     gBack++;
     asset = gHistory[gHistory.size() - 1 - gBack];
   } else if (step == 0) {
-    if (gHistory.empty()) return advance(1);
+    if (gHistory.empty()) return advanceOnce(1, false);
     asset = gHistory[gHistory.size() - 1 - gBack];
   } else if (gBack > 0) {
     gBack--;
     asset = gHistory[gHistory.size() - 1 - gBack];
   } else {
-    if (!pickFresh(asset, false)) return;
+    if (!pickFresh(asset, false)) return false;
     fresh = true;
   }
 
@@ -577,22 +710,24 @@ void advance(int step, bool requested = false) {
     if (fresh) pushHistory(asset);
     finishShowing(asset, buffered);
     prefetchNext();
-    return;
+    return false;
   }
   if (aborted) {
     if (fresh) {
       gPending = asset;
       gHavePending = true;
     }
-    return;  // a pending command takes over
+    return false;  // a pending command takes over
   }
 
   recordSkip(asset, err);
+  // gBack stays moved, so the next step goes past the broken photo instead of
+  // retrying it for ever; the redraw is of the one that was on screen.
   if (touched && !gHistory.empty()) {
     // Drawn straight to the panel and failed part way: put the current photo back.
     String redrawErr;
     bool a2, t2, b2;
-    const Asset& cur = gHistory[gHistory.size() - 1 - gBack];
+    const Asset& cur = gHistory[gHistory.size() - 1 - min(prevBack, gHistory.size() - 1)];
     if (loadAsset(cur, false, redrawErr, a2, t2, b2)) {
       if (b2) fx::run(tft, fx::Effect::WipeDown);
       gLoadingShown = false;
@@ -605,8 +740,17 @@ void advance(int step, bool requested = false) {
   // A preview rejected at its header costs little, so try the next one right
   // away: otherwise next/prev presses seem to do nothing on a library with
   // many broken previews. Back off once nothing is working.
-  if (fresh && !touched && gFailures < kMaxQuickSkips) return advance(1, requested);
+  if (fresh && !touched && gFailures < kMaxQuickSkips) return true;
   gNextAt = millis() + (gFailures >= kMaxQuickSkips ? kRetryAfterErrorMs : 1000);
+  return false;
+}
+
+// step: +1 next, -1 previous, 0 redraw the current photo. `requested`: the
+// user asked for it, so say so on screen if the photo still has to download.
+// A loop, not recursion: each quick skip used to nest another download (and
+// TLS handshake) on the 8 KB loop stack.
+void advance(int step, bool requested = false) {
+  while (advanceOnce(step, requested)) step = 1;
 }
 
 // ---------------------------------------------------- album on SD card ----
@@ -662,10 +806,14 @@ void allowSync(bool on) {
 }
 
 // Stops the task and waits until it has let go of WiFi and the card.
+// The task only sees the stop between decoded blocks, and before the first
+// one it can be waiting up to ~65 s (30 s for the connection, then connect,
+// headers and the JPEG header timeouts). Carrying on before it lets go would
+// switch WiFi off or close the card under it, so wait out that worst case.
 void stopSync() {
   if (!gSyncEvents) return;
   xEventGroupClearBits(gSyncEvents, kSyncRun);
-  if (!(xEventGroupWaitBits(gSyncEvents, kSyncIdle, pdFALSE, pdTRUE, pdMS_TO_TICKS(30000)) & kSyncIdle))
+  if (!(xEventGroupWaitBits(gSyncEvents, kSyncIdle, pdFALSE, pdTRUE, pdMS_TO_TICKS(75000)) & kSyncIdle))
     log_w("storing task did not stop");
 }
 
@@ -711,7 +859,7 @@ uint32_t mix32(uint32_t x) {
 // A random permutation of 0..n-1 that needs no memory: a small Feistel
 // network over the next even power of two, walking until it lands below n.
 size_t shuffled(size_t i, size_t n, uint32_t seed) {
-  if (n < 2) return 0;
+  if (n < 2 || i >= n) return 0;  // i >= n would never come back below n
   int bits = 2;
   while ((1u << bits) < n) bits++;
   if (bits & 1) bits++;
@@ -731,8 +879,10 @@ size_t shuffled(size_t i, size_t n, uint32_t seed) {
 }
 
 // Album index (oldest first) of the photo at position k (< n) in playing order.
-size_t slotAt(size_t k) {
-  const size_t n = cache::count();
+// `n` is the caller's count: the storing task can swap in a shorter album
+// list at any time, so it must not be read again here.
+size_t slotAt(size_t k, size_t n) {
+  if (k >= n) return SIZE_MAX;  // not stored, as far as cache::has() is concerned
   switch (gCfg.order) {
     case Order::Oldest: return k;
     case Order::Newest: return n - 1 - k;
@@ -753,12 +903,12 @@ size_t stepPos(size_t k, int dir, size_t n) {
 }
 
 void cacheSkip(size_t idx, const String& err) {
-  Asset a;
+  Asset a{};
   cache::asset(idx, a);
   log_w("asset %s: %s", a.id, err.c_str());
   state::setError(String("Skipped ") + a.id + ": " + err);
   state::countSkipped();
-  cache::markFailed(idx);  // not retried until the frame is next online
+  cache::markFailed(idx);  // not retried until the next pass (syncTask lists the album again)
 }
 
 // Next photo to store: the first missing one in playing order after the one
@@ -770,7 +920,7 @@ bool nextMissing(size_t& idx) {
   size_t k = gPlay.pos % n;
   for (size_t i = 0; i < n; i++) {
     k = k + 1 >= n ? 0 : k + 1;
-    const size_t s = slotAt(k);
+    const size_t s = slotAt(k, n);
     if (!cache::has(s) && !cache::failed(s)) {
       idx = s;
       return true;
@@ -779,12 +929,60 @@ bool nextMissing(size_t& idx) {
   return false;
 }
 
-// Decoder callback in the storing task: gives way when told to stop or when
-// the portal wants the connection. FreeRTOS shares core 1 with the slideshow.
+// ---- who goes first ----
+//
+// Heavy work happens one thing at a time, in this order:
+//   1. drawing a photo or a message (loop(), core 1)
+//   2. the portal (its own task, core 0), above all its Immich requests
+//   3. storing the album on the card (syncTask, core 1)
+// The storing task runs one priority below the slideshow (see setup() and
+// startSyncTask()), so whenever the slideshow has something to do it has
+// core 1 to itself, and the storing task decodes while loop() sleeps between
+// its passes (it sleeps 10 ms each time round, nearly all of the time).
+// What the scheduler can't see is checked by hand: before each download or
+// listing, foregroundBusy() (a photo being read from the card, the portal in
+// use or wanting the one Immich connection); while one runs, abortStoring()
+// (give the connection up at once, pause for the card).
+
+constexpr uint32_t kPortalQuietMs = 2000;  // no new download this soon after any portal request,
+// or after the portal last used the Immich connection. Long enough to cover
+// one page action's requests back to back, short enough that the thumbnail
+// the open portal fetches after each new photo doesn't cost every slide
+// several seconds of storing (it was 4 s).
+constexpr uint32_t kNetQuietMs = 1500;
+
+bool recent(uint32_t at, uint32_t ms) { return at && since(at) < ms; }
+
+// Why the storing task should not start a download (or listing) now, or
+// nullptr when it may. The reason goes in the log.
+const char* foregroundBusy() {
+  if (cache::reading()) return "photo being drawn";
+  if (immich::othersWaiting()) return "portal waiting for Immich";
+  if (recent(immich::lastForegroundUse(), kNetQuietMs)) return "portal used Immich";
+  if (recent(portal::lastActivity(), kPortalQuietMs)) return "portal request";
+  return nullptr;
+}
+
+// Why the last download gave way, for the log. Storing task only.
+const char* gGaveWayFor = "";
+
+// Decoder callback in the storing task, between blocks and while waiting for
+// data. The portal waiting for the connection, or a stop, ends the download
+// at once (it is fetched again later). A photo being drawn from the card only
+// pauses it: the decoder is mid-photo, and the card serves one at a time.
 bool abortStoring() {
-  // The slideshow is reading a frame: hold the download until it is done.
-  while (cache::reading() && syncRunning()) vTaskDelay(pdMS_TO_TICKS(5));
-  return !syncRunning() || immich::othersWaiting();
+  for (;;) {
+    if (!syncRunning()) {
+      gGaveWayFor = "told to stop";
+      return true;
+    }
+    if (immich::othersWaiting()) {
+      gGaveWayFor = "portal wants Immich";
+      return true;
+    }
+    if (!cache::reading()) return false;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 // Polled per photo while listing the album: stops only when told to. (The
@@ -802,7 +1000,29 @@ void syncRest(uint32_t ms) {
 }
 
 void syncTask(void*) {
+  immich::markBackground();
   int listFailures = 0;
+  // After a listing gave up: list generation `relistGen` again at `relistAt`.
+  constexpr uint32_t kRelistMinMs = 2 * 60 * 1000, kRelistMaxMs = 60 * 60 * 1000;
+  uint32_t relistGen = 0, relistAt = 0, relistWaitMs = kRelistMinMs;
+  // After a pass that left photos unstored: the same, so they are tried again
+  // (a damaged preview can be regenerated in Immich, a server can come back)
+  // without waiting for the next scheduled check, which a frame on USB never
+  // gets. Its own pause, growing while photos keep failing.
+  uint32_t retryWaitMs = kRelistMinMs;
+  String skipWhy;  // why the last photo was skipped, for the summary at the end of a pass
+  size_t laterIdx = SIZE_MAX;  // the photo that last failed for a reason worth retrying
+  int laterTries = 0;
+  // Photos in a row given up on for the server's or network's sake ("later").
+  // A few of those and the server is away: the pass ends and is tried again
+  // after a pause, rather than working through the whole album at up to
+  // ~20 s a photo (which kept a power-saver album check online all that time).
+  constexpr int kLaterRunMax = 3;
+  int laterRun = 0;
+  // For the log: when the last download ended (so the gap before the next
+  // one is visible), and how much of that gap was spent giving way, to what.
+  uint32_t idleFrom = millis(), heldMs = 0;
+  const char* heldBy = "";
   for (;;) {
     xEventGroupSetBits(gSyncEvents, kSyncIdle);
     xEventGroupWaitBits(gSyncEvents, kSyncRun, pdFALSE, pdTRUE, portMAX_DELAY);
@@ -815,8 +1035,11 @@ void syncTask(void*) {
       continue;
     }
 
-    if (cache::reading()) {  // the card is busy showing a photo
-      syncRest(20);
+    if (const char* why = foregroundBusy()) {  // a photo being drawn, or the portal first
+      const uint32_t t = millis();
+      syncRest(100);
+      heldMs += millis() - t;
+      heldBy = why;
       continue;
     }
     const uint32_t gen = gSyncGen;
@@ -826,6 +1049,8 @@ void syncTask(void*) {
       bool changed = false;
       if (cache::refresh(cfg, changed, err, abortListing)) {
         listFailures = 0;
+        laterRun = 0;
+        relistWaitMs = kRelistMinMs;
         cache::clearFailed();  // new session: try them again
         markSynced();
         if (changed) gListChanged = true;
@@ -833,50 +1058,142 @@ void syncTask(void*) {
       } else if (syncRunning()) {
         state::setError("Loading the album: " + err);
         log_w("album list: %s", err.c_str());
-        if (++listFailures >= 3) {  // the server is away; play what's stored and try next time
+        if (++listFailures >= 3) {  // the server is away; play what's stored and try again later
           listFailures = 0;
           markSynced();
           gListedGen = gen;
           gDoneGen = gen;
+          // On battery the next scheduled check tries again, but a frame on
+          // USB stays online and never gets one: list again after a pause,
+          // twice as long each time the server is still away.
+          relistGen = gen;
+          relistAt = millis() + relistWaitMs;
+          log_w("album list: giving up for %lu s", (unsigned long)(relistWaitMs / 1000));
+          relistWaitMs = min<uint32_t>(relistWaitMs * 2, kRelistMaxMs);
         } else {
           syncRest(kRetryAfterErrorMs);
         }
       }
+      idleFrom = millis();  // count the next gap from the end of the listing
+      heldMs = 0;
       continue;
     }
     if (gDoneGen == gen) {
+      // Only if nothing restarted the sync meanwhile (going online, a new
+      // album, Reload), which lists again anyway.
+      if (relistGen == gen && (int32_t)(millis() - relistAt) >= 0) {
+        relistGen = 0;
+        uint32_t expected = gen;
+        gSyncGen.compare_exchange_strong(expected, gen + 1);
+        continue;
+      }
       syncRest(500);
-      continue;
-    }
-    if (immich::othersWaiting()) {
-      syncRest(200);  // the portal first
       continue;
     }
 
     size_t idx;
     if (!nextMissing(idx)) {
-      Serial.printf("[cache] album stored: %u photos\n", cache::info().cached);
+      const cache::Info ci = cache::info();
+      Serial.printf("[cache] album done: %u of %u stored, %u failed\n", (unsigned)ci.cached, (unsigned)ci.total,
+                    (unsigned)ci.failed);
+      if (ci.failed && relistGen != gen) {
+        // One line for the portal that says how many and why, rather than
+        // only the last photo's id; the failed ones are not given up on.
+        state::setError(String(ci.failed) + " of " + String(ci.total) + " photos could not be stored (last: " +
+                        skipWhy + "); trying them again in " + String(retryWaitMs / 60000) + " min");
+        Serial.printf("[cache] trying the %u failed photos again in %lu s\n", (unsigned)ci.failed,
+                      (unsigned long)(retryWaitMs / 1000));
+        relistGen = gen;
+        relistAt = millis() + retryWaitMs;
+        retryWaitMs = min<uint32_t>(retryWaitMs * 2, kRelistMaxMs);
+      } else if (!ci.failed) {
+        retryWaitMs = kRelistMinMs;
+      }
       gDoneGen = gen;
       continue;
     }
     const AppConfig cfg = config::get();
     String err;
-    bool aborted = false;
     state::setLoading(true);
     const uint32_t t0 = millis();
-    const bool ok = cache::store(cfg, idx, abortStoring, err, aborted);
+    // One line per attempt: which photo, how long since the last attempt
+    // ended and how much of that was spent giving way (and to what), then
+    // the outcome. A long "after" with little "gave way" means the task
+    // was not getting the CPU or the album was being listed; a clean
+    // "failed" is the server's preview, not the frame.
+    char lead[128];
+    snprintf(lead, sizeof(lead), "[cache] photo %u (after %lu ms idle, %lu ms giving way%s%s): ", (unsigned)idx,
+             (unsigned long)(t0 - idleFrom), (unsigned long)heldMs, heldMs ? " to " : "", heldMs ? heldBy : "");
+    gGaveWayFor = "album changed";
+    cache::StoreTimes tm;
+    const cache::Stored res = cache::store(cfg, idx, abortStoring, err, &tm);
     state::setLoading(false);
-    if (ok) {
-      const cache::Info ci = cache::info();
-      Serial.printf("[cache] stored %u/%u in %lu ms\n", ci.cached, ci.total, millis() - t0);
-    } else if (aborted) {
-      syncRest(300);
-    } else {
-      Serial.printf("[cache] could not store photo %u: %s\n", (unsigned)idx, err.c_str());
-      cacheSkip(idx, err);
+    const unsigned long took = millis() - t0;
+    switch (res) {
+      case cache::Stored::Ok: {
+        const cache::Info ci = cache::info();
+        Serial.printf("%sstored %u/%u in %lu ms (request %lu, download+decode %lu, card %lu)\n", lead, (unsigned)ci.cached,
+                      (unsigned)ci.total, took, (unsigned long)tm.requestMs, (unsigned long)tm.bodyMs,
+                      (unsigned long)tm.writeMs);
+        if (idx == laterIdx) laterIdx = SIZE_MAX;
+        laterRun = 0;
+        break;
+      }
+      case cache::Stored::Aborted:
+        Serial.printf("%sgave way after %lu ms (%s); fetched again later\n", lead, took, gGaveWayFor);
+        syncRest(300);
+        break;
+      case cache::Stored::Later: {
+        // Not the photo's fault: try it again after a rest, longer each time,
+        // and only give up on it (for this session) after a few goes. In
+        // power saver the frame is online only for this check, on battery:
+        // one go, no rest.
+        const int tries = gSaverOn ? 1 : 3;
+        if (idx != laterIdx) {
+          laterIdx = idx;
+          laterTries = 0;
+        }
+        if (++laterTries >= tries) {
+          Serial.printf("%sskipped after %d tries (%lu ms): %s\n", lead, laterTries, took, err.c_str());
+          cacheSkip(idx, err);
+          skipWhy = err;
+          laterIdx = SIZE_MAX;
+          if (++laterRun >= kLaterRunMax) {
+            // Ends the pass the way a listing that gave up does; the photos
+            // skipped and those not tried yet are tried after the relisting.
+            laterRun = 0;
+            state::setError("Photos could not be fetched (last: " + err + "); trying again in " +
+                            String(retryWaitMs / 60000) + " min");
+            Serial.printf("[cache] %d photos in a row failed (server or network): pass ended, again in %lu s\n",
+                          kLaterRunMax, (unsigned long)(retryWaitMs / 1000));
+            relistGen = gen;
+            relistAt = millis() + retryWaitMs;
+            retryWaitMs = min<uint32_t>(retryWaitMs * 2, kRelistMaxMs);
+            gDoneGen = gen;
+          }
+        } else {
+          Serial.printf("%stry %d of 3 failed after %lu ms: %s; again in %d s\n", lead, laterTries, took,
+                        err.c_str(), laterTries * 5);
+          syncRest(laterTries * 5000);
+        }
+        break;
+      }
+      case cache::Stored::Failed:
+        Serial.printf("%sfailed after %lu ms, skipped: %s\n", lead, took, err.c_str());
+        cacheSkip(idx, err);
+        skipWhy = err;
+        laterRun = 0;  // the server answered
+        break;
     }
+    idleFrom = millis();
+    heldMs = 0;
+    heldBy = "";
   }
 }
+
+// The slideshow (Arduino's loop task) runs above the storing task, which
+// runs above the idle task. Both on core 1.
+constexpr UBaseType_t kSlideshowPriority = 2, kStorePriority = 1;
 
 void startSyncTask() {
   gSyncEvents = xEventGroupCreate();
@@ -885,7 +1202,16 @@ void startSyncTask() {
   // Core 1, next to the slideshow, which sleeps most of the time: the task
   // gets nearly the whole core for decoding, and WiFi and the portal keep
   // core 0 to themselves. (Only core 0's idle task is watchdog-checked.)
-  xTaskCreatePinnedToCore(syncTask, "store", 12288, nullptr, 1, nullptr, 1);
+  // Priority 1, below the slideshow (raised to 2 in setup()): at the same
+  // priority the two took turns, and decoding or a TLS handshake here halved
+  // the speed a photo was drawn. Not priority 0, though: that is the idle
+  // task's level, so the two time-sliced core 1 and the idle task halts the
+  // CPU until the next interrupt each time it runs, which took a large share
+  // of the core away from decoding and made every wait for network data
+  // (1 ms sleeps) last up to a tick longer. Mutexes lend it the priority of
+  // whoever waits for it, so a card write or the connection it holds is
+  // still let go of promptly.
+  xTaskCreatePinnedToCore(syncTask, "store", 12288, nullptr, kStorePriority, nullptr, 1);
 }
 
 void showCacheWaiting() {
@@ -910,19 +1236,25 @@ void cacheAdvance(int step, bool requested = false) {
     return;
   }
   if (gPlay.pos >= n) gPlay.pos = 0;
+  // Waiting at the end of the order only makes sense while photos are still
+  // to come (not yet tried this pass, and not failed). A scheduled re-check
+  // of a stored album used to hold the last photo on screen until the pass
+  // was over; a retry of failed photos now holds only while they are tried.
+  const cache::Info ci = cache::info();
+  const bool more = storing && ci.cached + ci.failed < ci.total;
   size_t k = gPlay.pos;
   int dir = step;
   for (size_t tries = 0; tries < n; tries++) {
-    if (dir > 0 && storing && gHaveShown && k + 1 >= n) break;  // the rest are on their way
+    if (dir > 0 && more && gHaveShown && k + 1 >= n) break;  // the rest are on their way
     if (dir != 0) k = stepPos(k, dir, n);
     dir = dir == 0 ? 1 : dir;  // a redraw falls forward past photos it can't show
-    const size_t idx = slotAt(k);
+    const size_t idx = slotAt(k, n);
     if (!cache::has(idx)) continue;
     String err;
     // Redraws go straight up; new photos get the transition.
     const fx::Effect effect = step == 0 ? fx::Effect::None : fx::resolveRows(fx::fromName(gCfg.transition));
     if (cache::show(tft, idx, err, effect)) {
-      Asset a;
+      Asset a{};
       cache::asset(idx, a);
       gPlay.pos = k;
       gNoticeUntil = 0;
@@ -931,6 +1263,7 @@ void cacheAdvance(int step, bool requested = false) {
       gLoadingShown = false;
       if (gCfg.showDate) ui::caption(ui::formatDate(a.date));
       ui::pausedBadge(gPaused);
+      overlaysAfterPhoto();
       state::setShowing(a.id, a.date);
       gFailures = 0;
       gNextAt = millis() + gCfg.intervalSec * 1000UL;
@@ -956,13 +1289,57 @@ void redraw() {
   }
 }
 
+// Keeps the charge bar and the IP label in step: drawn or updated over the
+// photo, and taken away (by repainting the photo from the card) when the
+// charger is pulled or the frame goes offline. The IP is checked every time
+// round, so it is gone before the power saver sleeps with the photo up. A
+// streamed photo keeps a stale overlay until the next one rather than
+// downloading again.
+void updateOverlays() {
+  if (!gHaveShown || gApMode || gShowingPattern || gScreenMessage.length()) return;
+  bool repaint = false;
+
+  const uint32_t ip = ipWanted();
+  if (ip != gIpShown) {
+    const String text = ipText(ip);
+    if (ip && text.length() >= ipText(gIpShown).length()) {  // covers the old one
+      ui::cornerLabel(text);
+      gIpShown = ip;
+    } else {
+      repaint = true;
+    }
+  }
+
+  static uint32_t lastCheck = 0;
+  if (since(lastCheck) >= 2000) {
+    lastCheck = millis();
+    int pct;
+    if (chargeBarWanted(pct)) {
+      if (pct != gChargeBarPct) {
+        ui::chargeBar(pct);
+        gChargeBarPct = pct;
+      }
+    } else if (gChargeBarPct >= 0) {
+      repaint = true;
+    }
+  }
+
+  if (!repaint || gNoticeUntil) return;  // a notice up: wait until it has gone
+  gChargeBarPct = -1;
+  gIpShown = 0;
+  if (!cache::isOpen()) return;
+  const uint32_t due = gNextAt;
+  cacheAdvance(0);  // draws whichever overlays are still wanted
+  gNextAt = due;
+}
+
 // ------------------------------------------------------------- power ----
 
 constexpr uint32_t kNoticeMs = 6000;
 
 // "Battery 82% - charging", or "" without a battery.
 String batteryLine() {
-  const power::Battery b = power::measureBattery();
+  const power::Battery b = power::battery();
   if (!board::kHasBattery || b.state == power::BatteryState::None || b.percent < 0) return "";
   String s = "Battery " + String(b.percent) + "%";
   if (b.state == power::BatteryState::Charging) s += " - charging";
@@ -981,7 +1358,7 @@ void showOnlineBadge() {
 }
 
 void showBatteryNotice() {
-  const power::Battery b = power::measureBattery();
+  const power::Battery b = power::battery();
   String title, l1, l2;
   if (!board::kHasBattery || b.state == power::BatteryState::None) {
     title = "No battery";
@@ -1039,8 +1416,11 @@ void goOnline(bool user) {
     return;
   }
   Serial.printf("[wifi] going online (%s)\n", user ? "BOOT" : "album check");
+  gOnlineTriedAt = max<uint32_t>(millis(), 1);
   const bool ok = gCfg.wifiSsid.length() && connectStation(gCfg, gHaveShown);
   if (ok) {
+    gRetryMs = kRetryMs;
+    gWifiDownAt = 0;
     gOffline = false;
     restartSync();
     state::setAp(false, WiFi.localIP().toString());
@@ -1056,13 +1436,25 @@ void goOnline(bool user) {
   }
   wifiOff();  // try again at the next scheduled check
   markSynced();
-  if (gHaveShown) cacheAdvance(0);  // clear the "Connecting" notice
+  gRetryMs = min(gRetryMs * 2, kRetryMaxMs);
+  if (gHaveShown) {  // clear the "Connecting" notice, keeping the photo's time
+    const uint32_t due = gNextAt;
+    cacheAdvance(0);
+    gNextAt = due;
+  }
 }
 
 // Back to the stored album once it is complete and the portal has gone quiet.
 void maybeGoOffline() {
-  if (cache::info().cached == 0 || portal::setupActive()) return;
   const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected) {
+    gWifiDownAt = 0;
+  } else if (!gWifiDownAt) {
+    gWifiDownAt = millis() | 1;
+  }
+  if (cache::info().cached == 0 || portal::setupActive()) return;
+  if (connected && !gSaverOn) return;  // power saver off: stay online, portal up
+  if (!connected && !gSaverOn && since(gWifiDownAt) < kWifiLostMs) return;  // may be back in a moment
   if (connected && !syncComplete()) return;  // still storing
   if (gUserOnline && since(gOnlineSince) < kOnlineIdleMs) return;  // BOOT was pressed to use the portal
   if (portal::lastActivity() && since(portal::lastActivity()) < kPortalIdleMs) return;  // in use
@@ -1121,6 +1513,7 @@ bool cacheUsable() { return cache::isOpen() && cache::info().cached > 0; }
   gSaverPaused = gPaused;
   stopSync();
   wifiOff();
+  power::noteSleepLevel();  // the wake-up compares its own WiFi-off reading with this one
   power::saverSleep(ms, true);
 }
 
@@ -1132,24 +1525,34 @@ void offlineIdle() {
     return;
   }
   if (!gPaused && (int32_t)(gNextAt - millis()) <= 0) return;  // the loop shows the next photo first
+  if (!gSaverOn) {
+    // Power saver off: no sleep. Back online now, then every few minutes
+    // while the WiFi can't be joined.
+    if (!gOnlineTriedAt || since(gOnlineTriedAt) >= gRetryMs) return goOnline(false);
+    delay(10);
+    return;
+  }
   sleepUntilNextPhoto();
 }
 
-// BOOT pressed while online: WiFi off now and power saver from here on.
-void enterSaver() {
+// BOOT (or the portal's button) with power saver off: WiFi off now and power
+// saver from here on.
+void enterSaver(const char* why = "power saver (BOOT)") {
   if (!cacheUsable()) {
     showOnlineBadge();  // nothing stored to play offline: stay online
     return;
   }
+  Serial.println("[power] power saver on");
+  gSaverOn = true;
   if (gApMode) {
     WiFi.softAPdisconnect(true);
     gApMode = false;
     portal::setApMode(false);
   }
-  goOffline("power saver (BOOT)");
+  goOffline(why);
   gOffline = true;
   if (gHaveShown) {
-    ui::notice("Power saver", "WiFi off - press BOOT to go online");
+    ui::notice("Power saver on", "WiFi off - press BOOT to turn it off");
     delay(1500);
     const uint32_t due = gNextAt;
     cacheAdvance(0);
@@ -1157,6 +1560,13 @@ void enterSaver() {
   } else {
     gNextAt = millis();
   }
+}
+
+// BOOT with power saver on: off again, and online with the portal for good.
+void leaveSaver() {
+  Serial.println("[power] power saver off");
+  gSaverOn = false;
+  goOnline(true);  // already online (an album check): just says where
 }
 
 [[noreturn]] void powerOff() {
@@ -1184,13 +1594,33 @@ constexpr int kLowBatteryPct = 5;
 RTC_DATA_ATTR uint8_t gLowStrikes = 0;  // low readings in a row (WiFi bursts dip the cell briefly)
 uint32_t gLastBatteryCheck = 0;
 
-// Nearly flat and not on the charger.
+// Nearly flat and not on the charger. Decided on the same level the screen
+// and portal show, so it never shuts down at a level it isn't showing. That
+// level is smoothed but follows a falling cell within ~20 s (it holds back
+// only rises), a few low readings in a row are needed, and every start or
+// wake-up reads the cell with WiFi still off.
+// A worn or nearly empty cell can be noisy enough to read as "no cell"; a
+// charger hunting with no cell sits near 4.2 V, so "no cell" with a low raw
+// voltage is a flat battery, not USB.
+constexpr float kNoCellFlatV = 3.4f;
+// Below this (smoothed) it is flat whatever the state says: a cell that is
+// really on the charger reads above it, the charge current lifting it, so a
+// "charging" picked up by mistake can't keep a flat cell running.
+constexpr float kFlatFloorV = 3.30f;
 bool batteryCritical(int& pct) {
   if (!board::kHasBattery) return false;
-  const power::Battery b = power::measureBattery();
+  const power::Battery b = power::battery();
   pct = b.percent;
+  if (b.state == power::BatteryState::None) {
+    pct = 0;
+    return b.volts > 0 && b.volts < kNoCellFlatV;
+  }
+  if (b.volts > 0 && b.volts < kFlatFloorV && b.state != power::BatteryState::Full) {
+    pct = max(pct, 0);
+    return true;
+  }
   return b.percent >= 0 && b.percent < kLowBatteryPct && b.state != power::BatteryState::Charging &&
-         b.state != power::BatteryState::Full && b.state != power::BatteryState::None;
+         b.state != power::BatteryState::Full;
 }
 
 // The charge-me screen for a few seconds, then off. BOOT then shows it
@@ -1219,19 +1649,23 @@ void checkBattery(int strikes) {
 // ---- woken from power saver ----
 
 // What a touch did, read straight after waking (the finger is often still down).
+// Same thirds as pollTouch(). A tap so short it is gone before the chip is
+// running again can't be located; it counts as "next".
 void touchWake() {
-  uint16_t x = 0, y = 0;
+  uint16_t rx = 0, ry = 0;
   bool located = false;
-  for (const uint32_t t0 = millis(); since(t0) < 250; delay(15)) {
-    if (gTouchCalibrated ? tft.getTouch(&x, &y) : rawTouchPressed()) {
-      located = gTouchCalibrated;
-      break;
-    }
+  for (const uint32_t t0 = millis(); since(t0) < 250 && !located; delay(10)) located = readTouch(rx, ry);
+  TouchZone zone = TouchZone::Next;
+  if (located) {
+    zone = touchZone(rx, ry, "wake");
+  } else {
+    Serial.println("[touch] wake: finger already lifted, next");
   }
-  if (located && x < tft.width() / 3) {
+  if (zone == TouchZone::Prev) {
     cacheAdvance(-1, true);
-  } else if (located && x <= tft.width() * 2 / 3) {
+  } else if (zone == TouchZone::Pause) {
     gPaused = !gPaused;
+    state::setPaused(gPaused);
     ui::pausedBadge(gPaused);
     if (!gPaused) gNextAt = millis() + 1500;
   } else {
@@ -1241,24 +1675,64 @@ void touchWake() {
   for (const uint32_t t0 = millis(); since(t0) < 2000 && digitalRead(board::kPinTouchIrq) == LOW;) delay(10);
 }
 
+// What the BOOT press that woke the frame from power saver was. Read by
+// readWakePress() first thing in setup(), before the settings, the panel and
+// the card are started (400-800 ms): read after them, as it used to be, a
+// quick double tap was over before anyone looked, and turned the power saver
+// off instead of showing the battery.
+enum class WakePress : uint8_t { Tap, DoubleTap, Hold };
+WakePress gWakePress = WakePress::Tap;
+
+// The second tap of a double tap counts until 400 ms after the first is let
+// go, and in any case until this long after the chip woke (millis() starts
+// at the wake-up, give or take the ~0.1-0.2 s the chip takes to boot): the
+// first tap is often over before the chip is running, so "after it was let
+// go" can't be timed. So a double tap from sleep should be two quick taps,
+// the second within about a second of the first; a slower second tap wakes
+// the frame (power saver off) and is then a tap of its own.
+constexpr uint32_t kWakeDoubleTapMs = 900;
+
+void readWakePress() {
+  // Held from the wake-up: shut down (millis() counts from about the press).
+  while (digitalRead(kPinBoot) == LOW) {
+    if (millis() >= kShutdownHoldMs) {
+      gWakePress = WakePress::Hold;
+      return;
+    }
+    delay(10);
+  }
+  delay(30);  // the contacts bounce on release; that isn't a second tap
+  const uint32_t until = max<uint32_t>(millis() + kDoubleTapMs, kWakeDoubleTapMs);
+  while ((int32_t)(millis() - until) < 0) {
+    if (digitalRead(kPinBoot) == LOW) {
+      gWakePress = WakePress::DoubleTap;
+      while (digitalRead(kPinBoot) == LOW) delay(10);
+      return;
+    }
+    delay(5);
+  }
+  gWakePress = WakePress::Tap;
+}
+
 // Woken from power saver: the photo is still on screen and WiFi is off. Does
 // what woke the frame and sleeps again. Returns only to go online: true for
-// a BOOT press, false for the scheduled album check.
+// a BOOT press (power saver now off), false for the scheduled album check.
 bool saverWakeup(power::Boot boot) {
   gOffline = true;
   gHaveShown = true;
   gPaused = gSaverPaused;
+  state::setPaused(gPaused);
   gNextAt = millis() + (uint32_t)max<int64_t>(0, gNextDueMs - wallMs());
 
   if (boot == power::Boot::SaverButton) {
-    // Hold: shut down. Double tap: battery. Single tap: online.
-    for (const uint32_t t0 = millis(); digitalRead(kPinBoot) == LOW; delay(10))
-      if (since(t0) >= kShutdownHoldMs) shutdownNow();
-    bool second = false;
-    for (const uint32_t t0 = millis(); since(t0) < kDoubleTapMs && !second; delay(5))
-      second = digitalRead(kPinBoot) == LOW;
-    if (!second) return true;
-    while (digitalRead(kPinBoot) == LOW) delay(10);
+    // Hold: shut down. Double tap: battery. Single tap: power saver off, online.
+    // (Already read, see readWakePress().)
+    if (gWakePress == WakePress::Hold) shutdownNow();
+    if (gWakePress == WakePress::Tap) {
+      Serial.println("[power] power saver off");
+      gSaverOn = false;
+      return true;
+    }
     showBatteryNotice();
     delay(kNoticeMs);
     const uint32_t due = gNextAt;
@@ -1291,9 +1765,91 @@ void cacheLoop() {
     return;
   } else {
     maybeGoOffline();
+    // Power saver off: the frame never goes offline, so the scheduled album
+    // check (which otherwise comes with going online) is started here. The
+    // listing marks the time, when it succeeds and when it gives up, so this
+    // fires once per period.
+    if (connected && !gOffline && syncComplete() && syncDue()) {
+      Serial.println("[cache] scheduled album check");
+      restartSync();
+    }
     if (connected && syncComplete()) maybeRoam(gCfg);  // a scan would stall a download
   }
   delay(gOffline ? 0 : 10);
+}
+
+// TFT_eSPI's private validTouch(): a press firm enough, and two samples close together.
+bool steadyTouch(uint16_t& x, uint16_t& y, uint16_t threshold) {
+  uint16_t z1 = 1, z2 = 0;
+  while (z1 > z2) {  // wait for the pressure to stop rising
+    z2 = z1;
+    z1 = tft.getTouchRawZ();
+    delay(1);
+  }
+  if (z1 <= threshold) return false;
+  uint16_t x1, y1, x2, y2;
+  tft.getTouchRaw(&x1, &y1);
+  delay(1);
+  if (tft.getTouchRawZ() <= threshold) return false;
+  delay(2);
+  tft.getTouchRaw(&x2, &y2);
+  if (abs(x1 - x2) > 20 || abs(y1 - y2) > 20) return false;
+  x = x1;
+  y = y1;
+  return true;
+}
+
+// TFT_eSPI::calibrateTouch() with a time limit. That one waits forever for
+// each corner, so started from the portal with nobody at the frame it held
+// the slideshow loop (and every queued command, even Reboot) for good.
+// Same corners, sampling and parameter layout (see touchToScreen()).
+bool runTouchCalibration(uint16_t params[5]) {
+  constexpr uint32_t kCornerTimeoutMs = 20000;
+  constexpr uint16_t kThreshold = 350 / 2;  // TFT_eSPI's Z_THRESHOLD/2: corners are less sensitive
+  constexpr int kSize = 15;
+  const int w = tft.width(), h = tft.height();
+  // Up left, bottom left, up right, bottom right: (corner x, corner y, inward x, inward y).
+  const int corners[4][4] = {{0, 0, kSize, kSize}, {0, h - 1, kSize, h - 1 - kSize},
+                             {w - 1, 0, w - 1 - kSize, kSize}, {w - 1, h - 1, w - 1 - kSize, h - 1 - kSize}};
+  int32_t v[8] = {0};
+  for (int i = 0; i < 4; i++) {
+    tft.fillScreen(TFT_BLACK);
+    const int cx = corners[i][0], cy = corners[i][1], ix = corners[i][2], iy = corners[i][3];
+    tft.drawLine(cx, cy, ix, iy, TFT_MAGENTA);
+    tft.drawLine(cx, cy, ix, cy, TFT_MAGENTA);
+    tft.drawLine(cx, cy, cx, iy, TFT_MAGENTA);
+    if (i > 0) delay(1000);  // time to lift the finger
+    for (int j = 0; j < 8; j++) {
+      uint16_t x, y;
+      const uint32_t t0 = millis();
+      while (!steadyTouch(x, y, kThreshold)) {
+        if (since(t0) > kCornerTimeoutMs) return false;
+        delay(5);
+      }
+      v[i * 2] += x;
+      v[i * 2 + 1] += y;
+    }
+    v[i * 2] /= 8;
+    v[i * 2 + 1] /= 8;
+  }
+  int32_t x0, x1, y0, y1;
+  const bool rotate = abs(v[0] - v[2]) > abs(v[1] - v[3]);  // touch and panel axes swapped
+  if (rotate) {
+    x0 = (v[1] + v[3]) / 2, x1 = (v[5] + v[7]) / 2, y0 = (v[0] + v[4]) / 2, y1 = (v[2] + v[6]) / 2;
+  } else {
+    x0 = (v[0] + v[2]) / 2, x1 = (v[4] + v[6]) / 2, y0 = (v[1] + v[5]) / 2, y1 = (v[3] + v[7]) / 2;
+  }
+  const bool invX = x0 > x1, invY = y0 > y1;
+  if (invX) std::swap(x0, x1);
+  if (invY) std::swap(y0, y1);
+  x1 -= x0;
+  y1 -= y0;
+  params[0] = x0 ? x0 : 1;
+  params[1] = x1 ? x1 : 1;
+  params[2] = y0 ? y0 : 1;
+  params[3] = y1 ? y1 : 1;
+  params[4] = rotate | (invX << 1) | (invY << 2);
+  return true;
 }
 
 void calibrateTouch() {
@@ -1301,11 +1857,17 @@ void calibrateTouch() {
   ui::message("Touch calibration", "Touch each corner arrow as it appears");
   delay(1500);
   AppConfig cfg = config::get();
-  tft.fillScreen(TFT_BLACK);
-  tft.calibrateTouch(cfg.touchCal, TFT_MAGENTA, TFT_BLACK, 15);
-  tft.setTouch(cfg.touchCal);
+  uint16_t cal[5];
+  if (!runTouchCalibration(cal)) {
+    ui::message("Calibration cancelled", "No touch for 20 s", "Run it again from the portal");
+    delay(2000);
+    redraw();
+    return;
+  }
+  memcpy(cfg.touchCal, cal, sizeof(cal));
   cfg.touchCalValid = true;
-  gTouchCalibrated = true;
+  config::tagTouchCal(cfg, tft.getRotation());  // so it still fits after a rotation change
+  loadTouchCal(cfg);
   config::set(cfg);
   gCfgVersion = config::version();  // nothing else changed
   gCfg = cfg;
@@ -1347,19 +1909,23 @@ void handleCommands() {
         restartSync();  // and check the album again
         break;
       case state::Cmd::GoOnline:
-        if (gOffline) {
-          goOnline(true);
+        // BOOT toggles the power saver, whether the frame is between photos
+        // with WiFi off or online for an album check.
+        if (gSaverOn) {
+          leaveSaver();
         } else {
-          enterSaver();  // online already: BOOT turns the power saver on
+          enterSaver();
         }
         break;
       case state::Cmd::ShowBattery:
         showBatteryNotice();
         break;
       case state::Cmd::GoOffline:
-        if (cache::isOpen() && cache::info().cached > 0) {
+        // The portal's power saver button: same as BOOT turning it on (which
+        // also closes the setup network if the portal was reached through it).
+        if (cacheUsable()) {
           delay(500);  // let the HTTP response go out
-          goOffline("asked in the portal");
+          enterSaver("power saver (portal)");
         } else {
           state::setError("Nothing stored on the SD card yet, so the frame stays online");
         }
@@ -1433,15 +1999,15 @@ void applyConfigChanges() {
   const bool intervalChanged = next.intervalSec != gCfg.intervalSec;
   const String prevTransition = gCfg.transition;
   gCfg = next;
+  loadTouchCal(gCfg);  // the portal tags an older calibration when the rotation changes
 
   power::setBacklight(gCfg.backlight);
 
   const bool transitionChanged = next.transition != prevTransition;
   if (rotated || lookChanged || transitionChanged) dropReady(true);  // decoded for the old settings
-  if (rotated || !wantBuffer()) fb::end();
+  if (rotated || !wantBuffer() || !keepBuffer()) fb::end();  // https: TLS needs that memory
   if (rotated || colorChanged) {
     ui::applyPanel(gCfg.rotation, gCfg.colorBgr, gCfg.colorInvert);
-    if (rotated) gTouchCalibrated = false;
     gScreenMessage = "";
   }
   syncCacheState();  // album, scaling or screen size may have changed
@@ -1480,6 +2046,9 @@ void setup() {
     while (digitalRead(kPinBoot) == LOW) delay(10);
     delay(50);
   }
+  // BOOT woke it from power saver: tap, double tap or hold, read now, while
+  // the second tap of a quick double tap can still be seen.
+  if (wake == power::Boot::SaverButton) readWakePress();
 
   config::begin();
   state::begin();
@@ -1493,10 +2062,8 @@ void setup() {
     ui::begin(gCfg.rotation, gCfg.colorBgr, gCfg.colorInvert);
   }
   power::begin(gCfg.backlight);
-  if (gCfg.touchCalValid) {
-    tft.setTouch(gCfg.touchCal);
-    gTouchCalibrated = true;
-  }
+  if (!saver) gSaverOn = false;  // power-on, reset or shutdown wake-up: power saver starts off
+  loadTouchCal(gCfg);
   // Too flat to run: the charge-me screen, then off. A saver wake-up wants a
   // second low reading first; a start (WiFi not on yet) reads true at once.
   checkBattery(saver ? 2 : 1);
@@ -1526,6 +2093,11 @@ void setup() {
   if (forceSetup) boot.remove("setup");
   boot.end();
 
+  // setup() and loop() run in Arduino's loop task (priority 1). Lift it one
+  // above the storing task so drawing always goes first; loop() sleeps
+  // 10 ms every time round, so the storing task still gets the core
+  // whenever nothing is being drawn.
+  vTaskPrioritySet(nullptr, kSlideshowPriority);
   startSyncTask();
   // The frame claims its card the first time it sees it.
   const cache::Card card = cache::begin();
@@ -1546,7 +2118,10 @@ void setup() {
     portal::begin(gApMode);
     return;
   }
-  if (saver) power::takeBacklight();  // card gone: start normally
+  if (saver) {  // card gone: start normally, and the saver can't play without it
+    power::takeBacklight();
+    gSaverOn = false;
+  }
 
   bool startOffline = false;
   if (!forceSetup && cache::isOpen() && cache::info().cached > 0) {
@@ -1571,6 +2146,7 @@ void setup() {
 
   portal::begin(gApMode);
   if (startOffline) {
+    gOnlineTriedAt = max<uint32_t>(millis(), 1);  // just tried: the next try waits
     goOffline("saved WiFi not reachable");
     markSynced();
     if (gHaveShown) cacheAdvance(0);  // clear the "Connecting" notice
@@ -1581,6 +2157,7 @@ void loop() {
   pollInputs();
   handleCommands();
   applyConfigChanges();
+  updateOverlays();
   if (since(gLastBatteryCheck) >= 30000) {
     gLastBatteryCheck = millis();
     checkBattery(3);

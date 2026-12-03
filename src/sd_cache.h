@@ -68,7 +68,18 @@ bool asset(size_t i, Asset& out);
 bool refresh(const AppConfig& cfg, bool& changed, String& err, jpeg::AbortFn abort = nullptr);
 
 // Downloads photo i's preview and stores it as a frame.
-bool store(const AppConfig& cfg, size_t i, jpeg::AbortFn abort, String& err, bool& aborted);
+enum class Stored : uint8_t {
+  Ok,
+  Aborted,  // `abort` fired, or the album changed meanwhile
+  Later,    // the network, server or card let it down: try again in a while
+  Failed,   // the photo itself can't be stored (broken preview, gone, card full)
+};
+// Where the time of one store() went, for the log: from the request to the
+// first byte of the JPEG, then download + decode (SD writes included).
+struct StoreTimes {
+  uint32_t requestMs = 0, bodyMs = 0, writeMs = 0;
+};
+Stored store(const AppConfig& cfg, size_t i, jpeg::AbortFn abort, String& err, StoreTimes* times = nullptr);
 
 // True while show() is reading a frame. The storing task holds everything
 // (download, decode, writes) until it is done: the card serves one at a time.

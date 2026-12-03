@@ -33,6 +33,8 @@ constexpr int kStepMv = 30;   // USB plugged in / pulled out shifts the cell at 
 constexpr int kTrendMv = 8;   // over kHistory windows
 constexpr int kFullMv = 4150;
 constexpr int kChargeRiseMv = 100;  // charge current lifts the reading this much (measured on unplug)
+constexpr int kWakeStepMv = 60;     // a power-saver wake-up this far off the last level: charger plugged/pulled
+constexpr int kAgainstPts = 5;      // the shown level only moves against the charge direction this far (50 mV)
 
 volatile uint8_t gBacklight = 100;
 
@@ -109,20 +111,28 @@ bool ulpBacklightStart(uint8_t pct) {
 portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 Battery gBattery;
 
-// Resting LiPo voltage (mV) to state of charge.
-struct Point { int mv, pct; };
-constexpr Point kCurve[] = {{4200, 100}, {4150, 95}, {4110, 90}, {4080, 85}, {4020, 80}, {3980, 75},
-                            {3950, 70},  {3910, 65}, {3870, 60}, {3850, 55}, {3840, 50}, {3820, 45},
-                            {3800, 40},  {3790, 35}, {3770, 30}, {3750, 25}, {3730, 20}, {3710, 15},
-                            {3690, 10},  {3610, 5},  {3300, 0}};
+// Resting cell voltage (mV) to state of charge, linear between empty and full:
+//   percent = (V - Vmin) / (Vmax - Vmin) * 100
+// Vmin is 3.2 V rather than the cell's absolute floor, to spare its lifespan.
+constexpr int kEmptyMv = 3200;
+constexpr int kFullCellMv = 4200;
 
+// Rounded to the nearest point, not cut down.
 int percentFor(int mv) {
-  if (mv >= kCurve[0].mv) return 100;
-  for (size_t i = 1; i < sizeof(kCurve) / sizeof(kCurve[0]); i++) {
-    const Point a = kCurve[i - 1], b = kCurve[i];
-    if (mv >= b.mv) return b.pct + (a.pct - b.pct) * (mv - b.mv) / (a.mv - b.mv);
-  }
-  return 0;
+  if (mv >= kFullCellMv) return 100;
+  if (mv <= kEmptyMv) return 0;
+  const int span = kFullCellMv - kEmptyMv;
+  return ((mv - kEmptyMv) * 200 + span) / (2 * span);
+}
+
+// The curve is for a resting cell, so take out the lift while charging. Near
+// the top the charger holds 4.2 V and its current (and so the lift) fades
+// away, so the correction fades with it: 4.10 V charging counts as 4.00 V,
+// 4.20 V as 4.20 V. Without the fade the level jumped by ~10 points the
+// moment the charger finished and the state turned from charging to full.
+int restingMv(int mv, BatteryState st) {
+  if (st != BatteryState::Charging) return mv;
+  return mv - constrain(4200 - mv, 0, kChargeRiseMv);
 }
 
 }  // namespace
@@ -165,15 +175,112 @@ void backlightBegin() {
 }
 
 // ---- battery state ----
+// Everything that shows or acts on the battery (the online badge, the
+// double-tap notice, the charge-me screen, the low-battery shutdown and the
+// portal) reads the one level kept here, through battery(). It used to be
+// worked out two ways: the portal took the 5 s average while the screen and
+// the shutdown took a fresh 32-sample burst, a millisecond long, that could
+// land on a WiFi transmit; and the charge correction hung on a state that
+// went back to "measuring" on every wake-up from power saver. So the numbers
+// differed between places and jumped by 5-15 points.
+//
+// Now: 50 samples over 5 s make a window; windows are smoothed (about 20 s);
+// the shown level only follows the way the charge is going (down on
+// battery, up on the charger) unless it moves a long way back; and level,
+// state and smoothed voltage are kept in RTC memory, so a power-saver
+// wake-up carries on from them instead of starting again.
 int gSum = 0, gCount = 0, gMin = INT_MAX, gMax = 0;
 int gHist[kHistory];
 int gHistLen = 0, gHistPos = 0;
 int gPrevMv = -1;
 BatteryState gState = BatteryState::Unknown;
 int gNoisyWindows = 0;  // consecutive windows that looked like no cell
+int gFiltMv = -1;       // smoothed cell voltage
+int gShown = -1;        // the level everyone sees
+
+// Survives deep sleep, for the next power-saver wake-up.
+struct Carry {
+  uint32_t magic;
+  int16_t mv;
+  int8_t pct;
+  BatteryState state;
+};
+constexpr uint32_t kCarryMagic = 0xBA770001;
+RTC_DATA_ATTR Carry gCarry;
+// The voltage to carry instead of the smoothed one, once noteSleepLevel() has
+// read the cell with WiFi off just before a power-saver sleep (-1: none).
+int gSleepMv = -1;
+
+// ---- on USB ----
+// No pin senses USB, so it is read off the cell, but latched: the battery
+// state alone flips on things that aren't a plug, like WiFi starting (a step
+// down) or the charger finishing. Set on charging, full, or a charger hunting
+// with no cell (high average). Cleared only by a clear unplug: the charge
+// lift vanishing at once, or a fall well below the best level seen on USB.
+constexpr int kNoCellUsbMv = 4100;   // "no cell" this high is a charger hunting, not an empty cell's noise
+constexpr int kUnplugStepMv = 70;    // the charge lift (~100 mV) going at once; WiFi steps are smaller
+constexpr int kUsbFallMv = 80;       // sustained fall from the peak: running off the cell
+RTC_DATA_ATTR bool gUsb = false;
+RTC_DATA_ATTR int16_t gUsbPeakMv = 0;
+
+void updateUsb(BatteryState st, int avg, int stepDown) {
+  const bool seen = st == BatteryState::Charging || st == BatteryState::Full ||
+                    (st == BatteryState::None && avg >= kNoCellUsbMv);
+  if (seen) {
+    if (!gUsb) Serial.printf("[battery] on USB (%s, %d mV)\n", stateName(st), avg);
+    gUsb = true;
+  }
+  if (!gUsb) return;
+  if (gFiltMv > gUsbPeakMv) gUsbPeakMv = gFiltMv;
+  if (seen) return;
+  const char* why = nullptr;
+  if (stepDown >= kUnplugStepMv) why = "step down";
+  else if (gFiltMv > 0 && gUsbPeakMv - gFiltMv >= kUsbFallMv) why = "fell from peak";
+  else if (st == BatteryState::None) why = "no cell, low";
+  if (!why) return;
+  Serial.printf("[battery] on battery (%s: %d mV, peak %d mV)\n", why, gFiltMv > 0 ? gFiltMv : avg, gUsbPeakMv);
+  gUsb = false;
+  gUsbPeakMv = 0;
+}
+
+// The level to show for a smoothed voltage, given what was shown before.
+// Small moves against the charge direction are noise (a WiFi burst, the
+// backlight; the linear scale is 10 mV a point), so
+// they are ignored. A new state starts from the reading as it is.
+int levelFor(int mv, BatteryState st, BatteryState prevSt, int shown) {
+  if (st == BatteryState::None) return -1;
+  if (st == BatteryState::Full) return 100;
+  const int pct = percentFor(restingMv(mv, st));
+  if (shown < 0 || st != prevSt) return pct;
+  int up = 2, down = 2;  // measuring: either way, past a small dead band
+  if (st == BatteryState::Discharging) up = kAgainstPts, down = 1;
+  if (st == BatteryState::Charging) up = 1, down = kAgainstPts;
+  const int d = pct - shown;
+  return d >= up || -d >= down ? pct : shown;
+}
+
+// Makes the new level the one battery() hands out, and keeps it for the next wake-up.
+void publish(BatteryState st, int raw, int jitter) {
+  const int pct = levelFor(gFiltMv, st, gState, gShown);
+  if (st != gState || pct != gShown)
+    Serial.printf("[battery] %d mV raw (jitter %d), %d mV smoothed: %s, %d%%\n", raw, jitter, gFiltMv,
+                  stateName(st), pct);
+  gState = st;
+  gShown = pct;
+  Battery b;
+  b.state = st;
+  b.volts = (st == BatteryState::None ? raw : gFiltMv) / 1000.0f;
+  b.percent = pct;
+  b.usb = gUsb;
+  portENTER_CRITICAL(&gMux);
+  gBattery = b;
+  gCarry = {kCarryMagic, (int16_t)(gSleepMv > 0 ? gSleepMv : max(gFiltMv, 0)), (int8_t)pct, st};
+  portEXIT_CRITICAL(&gMux);
+}
 
 void window(int avg, int jitter) {
   BatteryState st = gState;
+  bool stepped = false;
   // WiFi bursts dip a real cell briefly; only a sustained swing means no cell.
   gNoisyWindows = jitter > kNoBatteryJitterMv ? gNoisyWindows + 1 : 0;
   if (gNoisyWindows >= 2 || avg > kNoBatteryMv) {
@@ -181,32 +288,97 @@ void window(int avg, int jitter) {
     gHistLen = 0;  // trend restarts once a cell is back
   } else {
     if (st == BatteryState::None) st = BatteryState::Unknown;
-    if (gPrevMv > 0 && avg - gPrevMv > kStepMv) st = BatteryState::Charging;
-    else if (gPrevMv > 0 && gPrevMv - avg > kStepMv) st = BatteryState::Discharging;
-    else if (gHistLen == kHistory) {
-      const int oldest = gHist[gHistPos];  // the slot about to be overwritten
-      if (avg - oldest > kTrendMv) st = BatteryState::Charging;
-      else if (oldest - avg > kTrendMv) st = BatteryState::Discharging;
-    }
-    // Not charging and near the top: the charger has finished (or it was just unplugged full).
-    if (st != BatteryState::Charging && avg >= kFullMv) st = BatteryState::Full;
+    const bool hist = gHistLen == kHistory;
+    const int oldest = hist ? gHist[gHistPos] : avg;  // the slot about to be overwritten
+    stepped = gPrevMv > 0 && abs(avg - gPrevMv) > kStepMv;
+    if (stepped) st = avg > gPrevMv ? BatteryState::Charging : BatteryState::Discharging;
+    else if (hist && avg - oldest > kTrendMv) st = BatteryState::Charging;
+    else if (hist && oldest - avg > kTrendMv) st = BatteryState::Discharging;
+    // Level at the top for minutes and not known to be on battery: the charger has finished.
+    else if (hist && avg >= kFullMv && st != BatteryState::Discharging) st = BatteryState::Full;
     if (st == BatteryState::Full && avg < kFullMv - 30) st = BatteryState::Discharging;
     gHist[gHistPos] = avg;
     gHistPos = (gHistPos + 1) % kHistory;
     if (gHistLen < kHistory) gHistLen++;
   }
-  if (st != gState) Serial.printf("[battery] %s, %d mV (jitter %d)\n", stateName(st), avg, jitter);
-  gState = st;
+  const int stepDown = gPrevMv > 0 && st != BatteryState::None ? gPrevMv - avg : 0;
   gPrevMv = st == BatteryState::None ? -1 : avg;
+  // Smoothed over about four windows; a plug-in or pull-out is taken at once
+  // (a step that changes nothing, like WiFi starting, is just smoothed).
+  if (st == BatteryState::None) gFiltMv = -1;
+  else if (gFiltMv < 0 || (stepped && st != gState)) gFiltMv = avg;
+  else gFiltMv += (avg - gFiltMv) / 4;
+  updateUsb(st, avg, stepDown);
+  publish(st, avg, jitter);
+}
 
-  Battery b;
-  b.state = st;
-  b.volts = avg / 1000.0f;
-  // The curve is for a resting cell, so take out the lift while charging.
-  b.percent = st == BatteryState::None ? -1 : percentFor(st == BatteryState::Charging ? avg - kChargeRiseMv : avg);
-  portENTER_CRITICAL(&gMux);
-  gBattery = b;
-  portEXIT_CRITICAL(&gMux);
+// The first level after a start. A power-saver wake-up carries on from the
+// level before the sleep, moved half-way to a fresh reading (taken with WiFi
+// off, before anything else loads the cell); a big jump means the charger
+// was plugged in or pulled out while it slept. Any other start reads afresh.
+//
+// Both readings are taken with WiFi off (the one before the sleep by
+// noteSleepLevel()), so the difference is the cell, not the radio. A carried
+// "charging" has to show for it: a cell on the charger keeps rising while
+// the chip sleeps, so a wake-up that finds it no higher drops it. Carried as
+// it was, a "charging" picked up by mistake (WiFi switching off looks like a
+// plug-in) used to last for good in power saver, and with it the charge bar
+// and an exemption from the low-battery shutdown. The price: on a very short
+// photo interval a cell that really is charging can read no higher by
+// chance, and power saver then shows it as on battery until it is online.
+void startLevel(int fresh) {
+  const Carry c = gCarry;
+  const bool carried = saverWake(gBoot) && c.magic == kCarryMagic;
+  BatteryState st = BatteryState::Unknown;
+  int mv = fresh;
+  if (fresh > kNoBatteryMv) {
+    st = BatteryState::None;
+  } else if (carried) {
+    gShown = c.pct;
+    st = c.state;
+    const int d = fresh - c.mv;
+    if (st == BatteryState::None) mv = fresh;  // stays "none" until a 5 s window says otherwise
+    else if (d > kWakeStepMv) st = BatteryState::Charging;
+    else if (-d > kWakeStepMv) st = BatteryState::Discharging;
+    // Near the top the charger holds the cell at 4.2 V, so plugging in lifts
+    // it by less than kWakeStepMv: any clear rise up there is the charger.
+    else if (fresh >= kFullMv && d > kStepMv) st = BatteryState::Charging;
+    else {
+      mv = c.mv + d / 2;
+      if (st == BatteryState::Charging && d <= 0) {
+        Serial.printf("[battery] no rise while asleep (%d mV): not charging\n", d);
+        st = BatteryState::Unknown;
+      }
+    }
+    if (st == BatteryState::Full && mv < kFullMv - 30) st = BatteryState::Discharging;
+  }
+  if (!carried) gUsb = false, gUsbPeakMv = 0;  // a fresh start decides from scratch
+  // The USB latch otherwise only lets go after an 80 mV fall from its peak,
+  // which a cell in power saver takes hours to make: with nothing left that
+  // says USB (no charging, not full) and the cell no higher than the best
+  // seen on it, it is on battery. The peak is updated on every wake-up, so a
+  // peak left from an online (WiFi on, lower) reading is replaced first.
+  if (carried && gUsb && st != BatteryState::Charging && st != BatteryState::Full &&
+      st != BatteryState::None && fresh <= gUsbPeakMv) {
+    Serial.printf("[battery] on battery (no rise while asleep: %d mV, peak %d mV)\n", fresh, gUsbPeakMv);
+    gUsb = false;
+    gUsbPeakMv = 0;
+  }
+  gFiltMv = st == BatteryState::None ? -1 : mv;
+  updateUsb(st, fresh, carried && st != BatteryState::None && c.mv > 0 ? c.mv - fresh : 0);
+  gState = carried ? c.state : st;  // publish() then logs only a real change
+  if (!carried) gShown = -2;        // forces the first log line after a fresh start
+  publish(st, fresh, 0);
+}
+
+// 64 samples spread over ~20 ms, so one ADC glitch can't swing it.
+int readCellMv() {
+  int sum = 0;
+  for (int i = 0; i < 64; i++) {
+    sum += analogReadMilliVolts(board::kPinBattery);
+    delayMicroseconds(250);
+  }
+  return (int)(sum / 64 * board::kBatteryDivider);
 }
 
 void sample() {
@@ -290,15 +462,20 @@ void begin(uint8_t backlightPct) {
   if (board::kHasBacklight && !gUlpBacklight) backlightBegin();
   if (board::kHasBattery) {
     analogSetPinAttenuation(board::kPinBattery, ADC_11db);
-    // Seed with one quick reading so the portal has a value before the first window.
-    int sum = 0;
-    for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(board::kPinBattery);
-    const int mv = (int)(sum / 16 * board::kBatteryDivider);
-    gBattery.state = BatteryState::Unknown;
-    gBattery.volts = mv / 1000.0f;
-    gBattery.percent = mv > kNoBatteryMv ? -1 : percentFor(mv);
-    xTaskCreatePinnedToCore(task, "power", 2560, nullptr, 1, nullptr, 0);
+    // A level before the first 5 s window, for the start-up battery check.
+    startLevel(readCellMv());
+    xTaskCreatePinnedToCore(task, "power", 4096, nullptr, 1, nullptr, 0);
   }
+}
+
+void noteSleepLevel() {
+  if (!board::kHasBattery) return;
+  const int mv = readCellMv();
+  if (mv > kNoBatteryMv) return;  // no cell: nothing to compare with next time
+  portENTER_CRITICAL(&gMux);
+  gSleepMv = mv;  // publish() carries this from now on, should the power task get in first
+  if (gCarry.magic == kCarryMagic && gCarry.state != BatteryState::None) gCarry.mv = (int16_t)mv;
+  portEXIT_CRITICAL(&gMux);
 }
 
 void takeBacklight() {
@@ -320,17 +497,6 @@ Battery battery() {
   portENTER_CRITICAL(&gMux);
   Battery b = gBattery;
   portEXIT_CRITICAL(&gMux);
-  return b;
-}
-
-Battery measureBattery() {
-  Battery b = battery();
-  if (!board::kHasBattery || b.state == BatteryState::None) return b;
-  int sum = 0;
-  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(board::kPinBattery);
-  const int mv = (int)(sum / 32 * board::kBatteryDivider);
-  b.volts = mv / 1000.0f;
-  b.percent = percentFor(b.state == BatteryState::Charging ? mv - kChargeRiseMv : mv);
   return b;
 }
 

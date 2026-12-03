@@ -50,8 +50,16 @@ int qrCode(const String& text, int y, int maxPx);
 // Small caption in the bottom-left corner, drawn over the current image.
 void caption(const String& text);
 
+// Same style as caption(), in the bottom-right corner (the frame's IP while online).
+void cornerLabel(const String& text);
+
 // Pause marker in the top-right corner.
 void pausedBadge(bool paused);
+
+// Thin battery level bar along the top edge, drawn over the current image
+// while the charger is connected. The next image paints over it.
+void chargeBar(int percent);
+constexpr int kChargeBarHeight = 6;
 
 // Small notice centred at the top, drawn over the current image while the
 // next one downloads; the next image repaints it.

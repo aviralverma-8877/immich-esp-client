@@ -19,6 +19,15 @@ void begin();
 // download can step aside (e.g. for the portal's thumbnail).
 bool othersWaiting();
 
+// Called once by the SD storing task: its requests are background work, and
+// the others (portal, streaming slideshow) count as foreground.
+void markBackground();
+
+// millis() when a foreground request last let go of the connection, 0 if
+// none yet. The storing task waits a moment after it, since the portal tends
+// to ask again straight away (e.g. a page loading).
+uint32_t lastForegroundUse();
+
 // Checks the server is reachable and the API key is valid.
 // On success `info` holds e.g. "Immich 3.2.2 - signed in as Jane".
 bool testConnection(const AppConfig& cfg, String& info);
@@ -30,7 +39,10 @@ bool fetchBatch(const AppConfig& cfg, int& page, Asset* out, size_t max, size_t&
 
 // Pages through every image of the configured source, oldest first, calling
 // `each` for each one; `each` returns false to stop early (not an error).
-bool listAssets(const AppConfig& cfg, const std::function<bool(const Asset&)>& each, String& err);
+// `stop`, if given, is asked before a failed page is tried again: true ends
+// the listing as failed ("stopped"), so a retry never outlasts a stop request.
+bool listAssets(const AppConfig& cfg, const std::function<bool(const Asset&)>& each, String& err,
+                bool (*stop)() = nullptr);
 
 // Lists albums, people or tags as a JSON array of {id, name, count?}.
 bool listSources(const AppConfig& cfg, Source type, String& json, String& err);
@@ -39,7 +51,11 @@ bool listSources(const AppConfig& cfg, Source type, String& json, String& err);
 using ImageSink = std::function<bool(Stream& in, int len, String& err)>;
 
 // Downloads the asset's preview rendition and hands the body to `sink`.
-bool fetchPreview(const AppConfig& cfg, const char* assetId, const ImageSink& sink, String& err);
+// `status`, if given, gets the HTTP status (a negative HTTPClient error, or 0
+// when no request was made): a caller can tell a server or network problem,
+// worth trying again, from a photo that can't be had.
+bool fetchPreview(const AppConfig& cfg, const char* assetId, const ImageSink& sink, String& err,
+                  int* status = nullptr);
 
 // Receives the small thumbnail rendition (WebP or JPEG, as Immich is set up);
 // `type` is its Content-Type.

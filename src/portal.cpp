@@ -313,7 +313,10 @@ void handlePostConfig() {
   if (in["backlight"].is<int>()) c.backlight = constrain(in["backlight"].as<int>(), 5, 100);
   if (in["sdCache"].is<bool>()) c.sdCache = in["sdCache"];
   if (in["syncHours"].is<int>()) c.syncHours = constrain(in["syncHours"].as<int>(), 0, 24 * 30);
-  if (c.rotation != oldRotation) c.touchCalValid = false;  // calibration is per orientation
+  // A calibration is kept across orientation changes: the frame converts it.
+  // One saved by older firmware doesn't say which rotation it was made at,
+  // so record that it was the one in use until now.
+  if (c.rotation != oldRotation && c.touchCalValid) config::tagTouchCal(c, oldRotation);
 
   if (c.source == Source::All || c.source == Source::Favorites) {
     c.sourceId = "";
@@ -522,27 +525,38 @@ void handleCmd() {
   sendJson(200, out);
 }
 
+bool gOtaOk = false;  // the last upload was written and verified
+
 void handleUpdateDone() {
   if (!authorized()) return;
+  // Update.begin() may never have run (upload refused at its start), which
+  // leaves no error and isFinished() true (0 of 0): only an end() that
+  // succeeded counts.
+  const bool ok = gOtaOk && !Update.hasError();
   JsonDocument out;
-  out["ok"] = !Update.hasError();
-  if (Update.hasError()) out["error"] = Update.errorString();
+  out["ok"] = ok;
+  if (!ok) out["error"] = Update.hasError() ? Update.errorString() : "No firmware was received";
   sendJson(200, out);
-  if (!Update.hasError()) state::post(state::Cmd::Reboot);
+  if (ok) state::post(state::Cmd::Reboot);
 }
 
 void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     AppConfig cfg = config::get();
-    if (!cfg.adminPass.isEmpty() && !server.authenticate("admin", cfg.adminPass.c_str())) return;
+    // Same rule as authorized(): the setup AP has no portal password.
+    if (!gApMode && !cfg.adminPass.isEmpty() && !server.authenticate("admin", cfg.adminPass.c_str())) return;
     if (server.client().remoteIP() != gOwner) return;  // handleUpdateDone answers 423
+    gOtaOk = false;
     log_i("OTA start: %s", up.filename.c_str());
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (Update.isRunning() && Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
   } else if (up.status == UPLOAD_FILE_END) {
-    if (Update.isRunning() && !Update.end(true)) Update.printError(Serial);
+    if (Update.isRunning()) {
+      gOtaOk = Update.end(true);
+      if (!gOtaOk) Update.printError(Serial);
+    }
     log_i("OTA done: %u bytes", up.totalSize);
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
@@ -590,6 +604,8 @@ void task(void*) {
 
 }  // namespace
 
+volatile bool gRunning = false;  // the web server and its task are up
+
 void begin(bool apMode) {
   gApMode = apMode;
 
@@ -615,8 +631,10 @@ void begin(bool apMode) {
 
   // Core 0, next to the WiFi stack; the slideshow runs in loop() on core 1.
   // Stack covers a TLS handshake plus JSON parsing in /api/sources.
-  xTaskCreatePinnedToCore(task, "portal", 12288, nullptr, 1, nullptr, 0);
+  gRunning = xTaskCreatePinnedToCore(task, "portal", 12288, nullptr, 1, nullptr, 0) == pdPASS;
 }
+
+bool running() { return gRunning; }
 
 void setApMode(bool apMode) { gApMode = apMode; }
 

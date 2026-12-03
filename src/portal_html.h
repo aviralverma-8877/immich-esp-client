@@ -197,7 +197,7 @@ a{color:var(--accent)}
 </head>
 <body>
 <main>
-<div class="banner" id="offBanner" hidden><b>Frame disconnected.</b> It is probably in power saver, with WiFi off to save battery. Press <b>BOOT</b> on the frame once to bring it online; this page reconnects by itself.<div class="hint" id="offFor"></div></div>
+<div class="banner" id="offBanner" hidden><b>Frame disconnected.</b> It is probably in power saver, with WiFi off to save battery. Press <b>BOOT</b> on the frame once to turn power saver off and bring it online; this page reconnects by itself.<div class="hint" id="offFor"></div></div>
 <h1>Immich Frame</h1>
 
 <section>
@@ -277,11 +277,11 @@ a{color:var(--accent)}
 <div class="hint">The backlight uses the most power; lower brightness saves battery. Changes apply instantly.</div>
 <div id="sdRow">
 <label class="check"><input type="checkbox" id="sdCache" onchange="savePower()"> Keep the album on the SD card and switch WiFi off</label>
-<div class="hint">With an album selected, each photo is stored on the card once. When all are stored, WiFi turns off and the frame sleeps between photos. Press <b>BOOT</b> to bring it (and this page) back online for a few minutes; hold <b>BOOT</b> for 2 s to shut down, press it again to start.</div>
+<div class="hint">With an album selected, each photo is stored on the card once. The frame stays online until you turn power saver on: press <b>BOOT</b> once (or the button below) and WiFi turns off, the frame plays the stored photos and sleeps between them. Press <b>BOOT</b> again to turn power saver off and bring this page back. Hold <b>BOOT</b> for 2 s to shut down, press it again to start.</div>
 <label for="syncHours">Check the album for changes</label>
-<select id="syncHours" onchange="savePower()"><option value="0">Only when BOOT is pressed</option><option value="6">Every 6 hours</option><option value="12">Every 12 hours</option><option value="24">Once a day</option><option value="168">Once a week</option></select>
+<select id="syncHours" onchange="savePower()"><option value="0">Only when the frame comes online (BOOT or restart)</option><option value="6">Every 6 hours</option><option value="12">Every 12 hours</option><option value="24">Once a day</option><option value="168">Once a week</option></select>
 </div>
-<div class="btns"><button id="offBtn" onclick="cmd('offline')">Go offline now</button><button onclick="if(confirm('Shut the frame down? Press BOOT on the frame to start it again.'))cmd('shutdown')">Shut down</button><button id="fmtBtn" class="danger" onclick="if(confirm('Erase everything on the SD card and format it?'))cmd('formatsd')">Format SD card</button></div>
+<div class="btns"><button id="offBtn" onclick="cmd('offline')">Turn power saver on</button><button onclick="if(confirm('Shut the frame down? Press BOOT on the frame to start it again.'))cmd('shutdown')">Shut down</button><button id="fmtBtn" class="danger" onclick="if(confirm('Erase everything on the SD card and format it?'))cmd('formatsd')">Format SD card</button></div>
 <div class="msg" id="powerMsg"></div>
 </section>
 
@@ -450,7 +450,7 @@ async function cmd(c){
     return;
   }
   if(['offline','shutdown','formatsd'].includes(c)){
-    note('powerMsg',!r.ok?(r.error||'Failed'):c==='offline'?'Going offline - press BOOT on the frame to come back':c==='shutdown'?'Shutting down - press BOOT on the frame to start it':'Formatting the SD card - the album is stored again from scratch',r.ok);
+    note('powerMsg',!r.ok?(r.error||'Failed'):c==='offline'?'Power saver on, WiFi off - press BOOT on the frame to turn it off':c==='shutdown'?'Shutting down - press BOOT on the frame to start it':'Formatting the SD card - the album is stored again from scratch',r.ok);
     if(c==='formatsd')setTimeout(status,3000);
     return;
   }
@@ -516,7 +516,7 @@ async function status(){
       rows.push(['SD card',gb(used)+' of '+gb(d.cardMB)+' used ('+(pct<1&&used>0?'&lt;1':Math.round(pct))+'%) &middot; '+gb(d.freeMB)+' free'+
         '<div class="meter"><span style="width:'+Math.max(pct,used>0?1:0).toFixed(1)+'%"></span></div>']);
       if(d.total===undefined)rows.push(['Offline album',d.active?'loading...':'not in use (needs an album and the option under Power)']);
-      else rows.push(['Offline album',d.cached+' of '+d.total+' photos stored'+(d.failed?' &middot; '+d.failed+' failed':'')+(d.syncing?' &middot; storing...':d.cached&&d.cached+d.failed>=d.total?' &middot; complete, WiFi turns off when idle':'')+
+      else rows.push(['Offline album',d.cached+' of '+d.total+' photos stored'+(d.failed?' &middot; '+d.failed+' failed':'')+(d.syncing?' &middot; storing...':d.cached&&d.cached+d.failed>=d.total?' &middot; complete':'')+
         (d.total?'<div class="meter"><span style="width:'+(d.cached/d.total*100).toFixed(1)+'%"></span></div>':'')]);
     }}
   if(s.battery){const b=s.battery;rows.push(['Battery',b.state==='none'?'none fitted (on USB power)':(b.percent!=null?b.percent+'% &middot; ':'')+b.volts.toFixed(2)+' V &middot; '+esc(b.state)]);}

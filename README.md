@@ -8,7 +8,7 @@ The board's EasyEDA Pro project is in `ESP32-EasyEDA/`.
 Also builds for the Hosyond / LCDWiki 3.5" ESP32-32E display (E32R35T:
 ST7796U 320x480, XPT2046 touch): `pio run -e e32r35t -t upload`. Board pins
 are in `src/board.h`. That board has no user buttons, so control it by touch
-or from the portal; BOOT switches it online and off (see below). A 320x480
+or from the portal; BOOT turns power saver on and off (see below). A 320x480
 off-screen buffer doesn't fit in RAM without PSRAM, so photos draw straight
 to the panel, with no transitions or prefetch. Its RGB LED is not used.
 
@@ -23,23 +23,31 @@ the album on the card and plays it from there:
 - Each photo is downloaded once, scaled to the screen and stored as a raw
   frame (300 KB), by a background task while the slideshow plays what is
   already stored. Photos are only downloaded while WiFi is on.
-- **Power saver**: once every photo is stored (and the portal has been quiet
-  for a minute), or when you press BOOT while the frame is online, WiFi turns
-  off and the chip deep-sleeps between photos. It wakes only to show the next
+- **Power saver** is your choice, never automatic. After power-on or a
+  reset it is off: the frame stays online with the portal up, on USB or
+  battery alike. **Press BOOT** (or Portal > *Power* > *Turn power saver on*)
+  to turn it on: WiFi turns off and the chip deep-sleeps between photos. It wakes only to show the next
   photo from the card, about 1-2 s awake each time. The photo stays on screen
   while it sleeps: the panel is never reset, and the ULP co-processor keeps
   the backlight at the chosen brightness.
-- In power saver, **press BOOT** to come back online (the screen shows the
-  address and battery). The frame goes back to power saver after the portal
-  has been unused for 3 minutes, or at the next BOOT press. If the saved WiFi
-  can't be found, it opens the setup network instead. Touch still works:
-  left previous, middle pause, right next.
-- **Double-tap BOOT** to show the battery level.
+- With power saver off and the saved WiFi out of reach (or down for over a
+  minute), the frame keeps playing the stored album and stays awake, trying
+  the WiFi again every few minutes (2 min at first, up to 15). On battery
+  that drains it much faster than power saver does: turn power saver on if
+  the frame will be away from the WiFi for a while.
+- In power saver, **press BOOT** again to turn it off: the frame comes back
+  online (the screen shows the address and battery) and stays online until
+  the next BOOT press. If the saved WiFi can't be found, it opens the setup
+  network instead. Scheduled album checks go online briefly and back to
+  sleep. Touch still works: left previous, middle pause, right next.
+- **Double-tap BOOT** to show the battery level. From power saver's sleep,
+  make it two quick taps, the second within about a second of the first: a
+  slower second tap counts as a single press, which turns power saver off.
 - **Hold BOOT for 2 s** to shut down: the screen and backlight go off.
   **Press BOOT once** to start again.
-- Below 5% (not charging) the frame shows a charge-me battery and shuts
-  down. Pressing BOOT then only shows that screen again until the charger is
-  connected.
+- Below 5% (not charging), or below 3.3 V (about 10%) whatever the charge
+  state shows, the frame shows a charge-me battery and shuts down. Pressing
+  BOOT then only shows that screen again until the charger is connected.
 - The frame checks the album for new or removed photos at each start and, if
   set, every few hours (*Power* > *Check the album for changes*).
 
@@ -96,10 +104,9 @@ They build without `include/secrets.h` and write one image per board,
 | --- | --- |
 | BTN1 (IO39) | previous |
 | BTN2 (IO36) | next; hold 1.2 s to pause/resume |
-| Touch (after calibration) | left third previous, middle pause, right third next |
-| Touch (uncalibrated) | any tap = next |
+| Touch | tap the left third for the previous photo, the middle to pause/resume, the right third for the next one (also wakes the frame in power saver) |
 | Portal > Device > *Re-run setup* | restart into the setup network once, keeping settings (e.g. to change WiFi) |
-| BOOT press | power saver: go online and show the address; online: power saver |
+| BOOT press | turn power saver on (WiFi off); in power saver, turn it off (online, shows the address) |
 | BOOT double-tap | show the battery level |
 | BOOT held 2 s | shut down; press BOOT once to start |
 | BTN1 + BTN2 held at power-up for 3 s | factory reset (RJ9 board; otherwise Portal > Device) |
@@ -108,7 +115,11 @@ The two buttons can be swapped under *Slideshow > Buttons* in the portal; the
 pause hold always follows the next button. When a photo you asked for still
 has to download, *Loading next photo...* shows at the top until it appears.
 
-Run *Calibrate touch* from the portal once, and again after changing orientation.
+Touch works without calibrating, using a typical mapping for the panel, in
+every orientation. If taps land on the wrong side, run *Calibrate touch* from
+the portal once; the calibration then follows later orientation changes. A
+tap acts as soon as the finger lands, and holding the finger down does not
+repeat. In power saver a tap too quick to be read after waking counts as next.
 
 ## Display colours
 
@@ -121,16 +132,35 @@ and *Inversion* until each bar matches its label; changes apply instantly.
 
 - `immich_client` uses `POST /api/search/random` (shuffle) or
   `POST /api/search/metadata` (newest/oldest, paged) with `albumIds`,
-  `personIds`, `tagIds` or `isFavorite`, fetching 20 ids per batch.
-- Each photo is the Immich *preview* rendition (`/api/assets/{id}/thumbnail?size=preview`,
-  1440 px JPEG by default). `jpeg_stream` decodes it straight from the HTTP
+  `personIds`, `tagIds` or `isFavorite`, fetching 20 ids per batch. Archived
+  photos are left out, except from an album. A random pick from an album uses
+  the search `filter` form (Immich 3.2+), which also covers albums shared with
+  you; the older form only returns your own and partners' photos there.
+- Each photo is the Immich *preview* rendition (`/api/assets/{id}/thumbnail?size=preview&edited=true`,
+  1440 px JPEG by default; edits made in Immich are shown). `jpeg_stream` decodes it straight from the HTTP
   stream with TJpgDec, using the coarsest 1/1–1/8 scale that still covers the
   screen and then resampling to an exact fit or fill, so no image buffer is
   needed (the WROOM-32 has no PSRAM).
+- Between decoded blocks the decoder drains the socket into a read-ahead
+  buffer (16 KB when the heap allows), so the download carries on while it
+  decodes; the ESP32's TCP receive window is only 5.7 KB. A reply that doesn't
+  start like a JPEG is rejected on its first bytes and the rest is not
+  downloaded. Download and decoding time grow with the preview's size, so a
+  smaller Immich preview resolution (Administration > Settings > Image)
+  makes the frame faster, at the cost of sharpness in Immich's own viewer.
 - The portal's preview is Immich's small *thumbnail* rendition of the asset
   id it asks for, relayed by the frame (`/api/thumb?id=`) because the browser
   has no API key. While the portal waits for the Immich connection, the
   background download of the next photo steps aside and resumes later.
+- With the album on the SD card, heavy work is done one thing at a time:
+  drawing a photo or message first, then the portal, then storing photos.
+  The storing task runs below the slideshow's priority, and doesn't start a
+  download while a photo is being drawn or within a few seconds of the
+  portal being used. A download that stalls or is cut short is tried again
+  (three times; once in power saver) instead of the photo being skipped as
+  broken. After three photos in a row fail that way the server is taken to
+  be away: storing pauses and starts over after a few minutes, longer each
+  time.
 - WiFi joins the strongest AP with the saved SSID (all-channel scan; the
   ESP32 default fast scan takes the first one heard), which matters with
   repeaters or mesh nodes. Every 5 min, below -70 dBm, it rescans and
@@ -144,4 +174,5 @@ and *Inversion* until each bar matches its label; changes apply instantly.
   reset the chip (seen with the portal open in several tabs).
 
 Requirements: Immich preview format must be JPEG (Administration > Settings >
-Image), which is the default. Tested against the API of Immich 3.2.
+Image), which is the default, and not progressive. Needs Immich 3.2 or newer;
+checked against the API of Immich 3.4.2.
