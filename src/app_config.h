@@ -46,12 +46,23 @@ struct AppConfig {
   // Portal
   String adminPass;  // optional HTTP basic auth password (user "admin")
 
-  // Touch calibration from TFT_eSPI::calibrateTouch()
+  // Touch calibration in TFT_eSPI::calibrateTouch()'s layout. touchCal[4]
+  // bits 0-2 are its axis flags; bit 3 (kTouchCalTagged) set means bits 4-5
+  // hold the rotation it was made at, so it keeps working after the
+  // orientation changes. Older ones lack the tag and belong to the rotation
+  // that was set when they were saved.
   bool touchCalValid = false;
   uint16_t touchCal[5] = {0, 0, 0, 0, 0};
 };
 
 namespace config {
+
+constexpr uint16_t kTouchCalTagged = 0x08;
+
+// Records the rotation an untagged calibration was made at (see AppConfig).
+inline void tagTouchCal(AppConfig& c, uint8_t rotation) {
+  if (!(c.touchCal[4] & kTouchCalTagged)) c.touchCal[4] = (c.touchCal[4] & 0x07) | kTouchCalTagged | ((rotation & 3) << 4);
+}
 
 void begin();
 

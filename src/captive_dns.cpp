@@ -41,6 +41,7 @@ size_t captiveDnsReply(const uint8_t* q, size_t n, const uint8_t ip[4], uint8_t*
   const size_t qEnd = i + 5;  // terminating zero, QTYPE, QCLASS
   const uint16_t qtype = rd16(q + i + 1);
   const bool answer = qtype == kTypeA || qtype == kTypeAny;
+  if (answer && qEnd + 16 > kMaxPacket) return 0;  // no room for the A record in r
 
   // Reply: same id and question, no authority/additional records, and an
   // A record for A/ANY. Other types (AAAA, HTTPS...) get NOERROR with no

@@ -80,6 +80,11 @@ struct JDEC {
 	size_t (*infunc)(JDEC*, uint8_t*, size_t);	/* Pointer to jpeg stream input function */
 	void* device;				/* Pointer to I/O device identifiler for the session */
 	uint8_t swap;       /* Added by Bodmer to control byte swapping */
+	uint16_t vis[4];	/* Immich Frame: left, top, right, bottom of the part of the
+						   (scaled) image that is wanted, inclusive. jd_prepare() sets
+						   the whole image; set it before jd_decomp(). Blocks entirely
+						   outside are still read (the stream must be) but neither
+						   transformed nor output, e.g. what a "fill" crop cuts off. */
 };
 
 

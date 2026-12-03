@@ -8,6 +8,9 @@ namespace portal {
 // DNS server that resolves every name to the access point.
 void begin(bool apMode);
 
+// True once begin() has the web server and its task running.
+bool running();
+
 // Switches captive DNS off once the station link is up and the AP is closed.
 void setApMode(bool apMode);
 

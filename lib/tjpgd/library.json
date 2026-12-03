@@ -1,0 +1,8 @@
+{
+  "name": "tjpgd",
+  "version": "0.3.0+immich",
+  "description": "ChaN's TJpgDec R0.03, patched for Immich previews and sped up (see README.md). Built with -O2 rather than the project's -Os: it is the photo decoder's inner loop and the extra few KB of code buy a faster decode.",
+  "build": {
+    "flags": ["-O2"]
+  }
+}

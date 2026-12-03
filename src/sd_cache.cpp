@@ -4,6 +4,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <rom/crc.h>
+#include <esp_heap_caps.h>
 #include <sd_diskio.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@ constexpr size_t kRec = 48;           // 36 id, space, 10 date, newline
 constexpr size_t kMaxAssets = 8000;   // ~2.4 GB of frames at 320x480
 constexpr uint32_t kHaveMagic = 0x31564148;  // "HAV1"
 constexpr uint64_t kSpareBytes = 4ull << 20;
+constexpr size_t kWriteBuffer = 16 * 1024;  // file buffer while storing a frame
 
 SPIClass gSpi(VSPI);
 SemaphoreHandle_t gLock = xSemaphoreCreateRecursiveMutex();
@@ -79,10 +81,46 @@ void updateSpace() {
   gFree = gTotal - SD.usedBytes();
 }
 
+// Clocks the card until it has sent 0xFF (idle) for 16 bytes in a row; false
+// if it is still busy after `ms`.
+bool waitCardIdle(uint32_t ms) {
+  int idle = 0;
+  for (const uint32_t t0 = millis(); millis() - t0 < ms;) {
+    idle = gSpi.transfer(0xFF) == 0xFF ? idle + 1 : 0;
+    if (idle >= 16) return true;
+  }
+  return false;
+}
+
+// A reset of the ESP32 (USB serial opening, an upload, the EN button) does
+// not power-cycle the card. If the storing task was in the middle of reading
+// or writing, the card is still inside that transfer and ignores the reset
+// command SD.begin() starts with, so the frame booted with "no SD card" and
+// only found it on a later retry. Finish whatever it was doing first:
+// complete a half-sent block, end a multi-block write (stop token 0xFD) or
+// read (CMD12), and wait until it is idle. Harmless on a card that is idle.
+void releaseCard() {
+  pinMode(board::kPinSdCs, OUTPUT);
+  digitalWrite(board::kPinSdCs, HIGH);
+  gSpi.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for (int i = 0; i < 10; i++) gSpi.transfer(0xFF);
+  digitalWrite(board::kPinSdCs, LOW);
+  for (int i = 0; i < 520; i++) gSpi.transfer(0xFF);  // rest of a data block and its CRC
+  gSpi.transfer(0xFD);                                // stop token, if a multi-block write was open
+  waitCardIdle(500);                                  // a write in progress holds MISO low
+  static const uint8_t kCmd12[] = {0x40 | 12, 0, 0, 0, 0, 0x61};
+  for (uint8_t b : kCmd12) gSpi.transfer(b);
+  waitCardIdle(500);
+  digitalWrite(board::kPinSdCs, HIGH);
+  for (int i = 0; i < 10; i++) gSpi.transfer(0xFF);
+  gSpi.endTransaction();
+}
+
 bool mount() {
   if (!gSpiReady) {
     gSpi.begin(board::kPinSdSck, board::kPinSdMiso, board::kPinSdMosi, board::kPinSdCs);
     gSpiReady = true;
+    releaseCard();
   }
   gMounted = SD.begin(board::kPinSdCs, gSpi, kSpiHz, "/sd", 6, false);
   return gMounted;
@@ -224,7 +262,7 @@ Sector0 probeSector0(uint8_t pdrv) {
 Card begin() {
   if (!board::kHasSd) return Card::None;
   // A card left mid-write by a reset can take a moment to answer properly.
-  for (int attempt = 0; attempt < 4; attempt++) {
+  for (int attempt = 0; attempt < 6; attempt++) {
     if (attempt) delay(300);
     if (!mount()) continue;
     updateSpace();
@@ -427,7 +465,7 @@ bool refresh(const AppConfig& cfg, bool& changed, String& err, jpeg::AbortFn abo
     crc = crc32_le(crc, (const uint8_t*)rec, kRec);
     n++;
     return true;
-  }, err);
+  }, err, abort);
   {
     Lock l;
     f.close();
@@ -475,68 +513,109 @@ bool refresh(const AppConfig& cfg, bool& changed, String& err, jpeg::AbortFn abo
   return true;
 }
 
-bool store(const AppConfig& cfg, size_t i, jpeg::AbortFn abort, String& err, bool& aborted) {
-  aborted = false;
+Stored store(const AppConfig& cfg, size_t i, jpeg::AbortFn abort, String& err, StoreTimes* times) {
   Asset a;
   if (!asset(i, a)) {
     err = "cannot read the photo list on the SD card";
-    return false;
+    return Stored::Later;
   }
   if (gFree < frameBytes() + kSpareBytes) {
     err = "SD card is full";
-    return false;
+    return Stored::Failed;
   }
+  // This album and size, as they are now: another one can be opened while the
+  // photo downloads, and its frames must not be written at this one's size.
   String geomDir;
+  int w, h;
+  bool fill;
   {
     Lock l;
     geomDir = gGeomDir;
+    w = gW;
+    h = gH;
+    fill = gFill;
   }
+  const size_t want = (size_t)w * h * 2;
   const String tmp = geomDir + "/part.tmp";
   File f;
   {
     Lock l;
-    const String dir = gGeomDir + "/" + String(a.id).substring(0, 2);
+    const String dir = geomDir + "/" + String(a.id).substring(0, 2);
     if (!SD.exists(dir)) SD.mkdir(dir);
     f = SD.open(tmp, FILE_WRITE);
+    // The default 4 KB file buffer sends a 300 KB frame to the card as 75
+    // writes, and each write costs a fixed overhead (command, the card's
+    // busy time, the file system's bookkeeping) on top of the data. A 16 KB
+    // buffer makes that 19. Only with heap to spare (an HTTPS session and
+    // the portal need theirs); otherwise the default stays.
+    if (f && heap_caps_get_free_size(MALLOC_CAP_8BIT) > kWriteBuffer + 64 * 1024 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > kWriteBuffer)
+      f.setBufferSize(kWriteBuffer);
   }
   if (!f) {
     err = "cannot write to the SD card";
-    return false;
+    return Stored::Later;
   }
   size_t written = 0;
   uint32_t tStart = millis(), tBody = 0, tWrite = 0;
+  int status = 0;
+  jpeg::Fault fault = jpeg::Fault::None;
+  bool reached = false;  // the JPEG body arrived and decoding began
   bool ok = immich::fetchPreview(cfg, a.id, [&](Stream& in, int len, String& e) {
     tBody = millis();
-    return jpeg::decode(in, len, gW, gH, gFill, abort, [&](int, int rows, const uint16_t* px) {
-      const size_t bytes = (size_t)gW * rows * 2;
+    reached = true;
+    return jpeg::decode(in, len, w, h, fill, abort, [&](int, int rows, const uint16_t* px) {
+      const size_t bytes = (size_t)w * rows * 2;
       const uint32_t tw = millis();
       Lock l;
       const size_t w = f.write((const uint8_t*)px, bytes);
       tWrite += millis() - tw;
       written += w;
       return w == bytes;
-    }, e, aborted);
-  }, err);
+    }, e, fault);
+  }, err, &status);
   const uint32_t tDone = millis();
   Lock l;
   f.close();
-  log_i("store: request %lu ms, download+decode %lu ms (SD writes %lu ms)", tBody - tStart, tDone - tBody,
-        tWrite);
-  if (ok && written != frameBytes()) {
-    ok = false;
+  if (times) {
+    times->requestMs = (reached ? tBody : tDone) - tStart;
+    times->bodyMs = reached ? tDone - tBody : 0;
+    times->writeMs = tWrite;
+  }
+  Stored result = Stored::Ok;
+  if (!ok) {
+    if (reached) {
+      switch (fault) {
+        case jpeg::Fault::Aborted: result = Stored::Aborted; break;
+        case jpeg::Fault::Format: result = Stored::Failed; break;
+        default: result = Stored::Later; break;  // cut short, no memory, SD card: not the photo's fault
+      }
+    } else {
+      // No body: busy, no connection or a server error is worth another go;
+      // 4xx (gone, no permission) or a reply that isn't a JPEG is not.
+      result = status <= 0 || status >= 500 || status == 408 || status == 429 ? Stored::Later : Stored::Failed;
+    }
+  } else if (written != want) {
+    result = Stored::Failed;
     err = "incomplete frame";
   }
-  // Closed, another album or size opened, or re-listed meanwhile: not ours to keep.
-  if (!gOpen || gGeomDir != geomDir || i >= gCount) ok = false;
-  const String path = framePath(a.id);
-  if (ok) {
-    removeIfThere(path);
-    ok = SD.rename(tmp, path);
-    if (!ok) err = "cannot save the frame on the SD card";
+  // Closed, another album or size opened, or re-listed meanwhile: not ours to
+  // keep, and not this photo's fault.
+  if (result == Stored::Ok && (!gOpen || gGeomDir != geomDir || i >= gCount)) {
+    result = Stored::Aborted;
+    err = "album changed";
   }
-  if (!ok) {
+  const String path = framePath(a.id);
+  if (result == Stored::Ok) {
+    removeIfThere(path);
+    if (!SD.rename(tmp, path)) {
+      result = Stored::Later;
+      err = "cannot save the frame on the SD card";
+    }
+  }
+  if (result != Stored::Ok) {
     SD.remove(tmp);
-    return false;
+    return result;
   }
   setBit(gHave, i, true);
   setBit(gFailed, i, false);
@@ -544,7 +623,7 @@ bool store(const AppConfig& cfg, size_t i, jpeg::AbortFn abort, String& err, boo
   gCachedN = countBits(gHave);
   gFailedN = countBits(gFailed);
   gFree = gFree > written ? gFree - written : 0;
-  return true;
+  return Stored::Ok;
 }
 
 bool reading() { return gReading; }

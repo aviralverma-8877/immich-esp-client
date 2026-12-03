@@ -272,12 +272,36 @@ void caption(const String& text) {
   tft.setTextDatum(TL_DATUM);
 }
 
+void cornerLabel(const String& text) {
+  if (text.isEmpty()) return;
+  tft.setTextDatum(BR_DATUM);
+  tft.setTextPadding(0);
+  const int pad = 4;
+  const int w = tft.textWidth(text, 2) + pad * 2;
+  const int h = tft.fontHeight(2) + pad;
+  tft.fillRect(tft.width() - w, tft.height() - h, w, h, TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString(text, tft.width() - pad, tft.height() - 2, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
 void pausedBadge(bool paused) {
   const int x = tft.width() - 26, y = 6;
   if (!paused) return;  // the next image repaints the corner
   tft.fillRoundRect(x, y, 20, 20, 4, TFT_BLACK);
   tft.fillRect(x + 5, y + 4, 4, 12, TFT_WHITE);
   tft.fillRect(x + 11, y + 4, 4, 12, TFT_WHITE);
+}
+
+void chargeBar(int percent) {
+  const int w = tft.width(), h = kChargeBarHeight;
+  const uint16_t kOutline = 0xC7FF;  // pale cyan, like a glowing rim
+  const uint16_t kFill = 0x3FE8;     // bright green
+  tft.fillRect(0, 0, w, h, TFT_BLACK);
+  tft.drawRect(0, 0, w, h, kOutline);
+  const int inner = w - 4;
+  const int fill = inner * constrain(percent, 0, 100) / 100;
+  if (fill > 0) tft.fillRect(2, 2, fill, h - 4, kFill);
 }
 
 void loadingBadge(const String& text) {

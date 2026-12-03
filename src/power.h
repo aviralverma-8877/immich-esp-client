@@ -22,6 +22,7 @@ struct Battery {
   BatteryState state = BatteryState::None;
   float volts = 0;  // smoothed, at the cell
   int percent = -1; // -1 when there is no battery
+  bool usb = false; // on USB power: latched, so a WiFi dip or the charger finishing doesn't flip it
 };
 
 enum class Boot : uint8_t {
@@ -48,11 +49,17 @@ void takeBacklight();  // from the ULP back to the normal PWM
 void setBacklight(uint8_t pct);  // 5..100
 void setBusy(bool busy);         // the status LED, on boards with a single LED
 
+// The one battery level: what the screen, the portal and the low-battery
+// shutdown all use, so they always agree. Smoothed and steadied (see
+// power.cpp); fresh from begin() on, including after a power-saver wake-up.
 Battery battery();
-// battery() with the level read fresh: the averaged one goes stale while
-// the chip spends its time asleep.
-Battery measureBattery();
 const char* stateName(BatteryState s);
+
+// Right before a power-saver sleep, with WiFi already off: reads the cell
+// (~20 ms) and keeps that for the next wake-up to compare with. Its own
+// reading is also taken with WiFi off, so a rise or fall between the two is
+// the charger or the cell, not the radio's load coming or going.
+void noteSleepLevel();
 
 // Power saver: deep sleep for `ms` (0 = until BOOT or a touch) with the
 // photo left on screen. WiFi must be off.

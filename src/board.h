@@ -32,6 +32,13 @@ constexpr int kPinSdCs = 5, kPinSdSck = 18, kPinSdMiso = 19, kPinSdMosi = 23;
 constexpr bool kHasSd = true;
 // TFT_eSPI's ST7796_Rotation.h, without the colour-order bit.
 constexpr uint8_t kMadctl[4] = {0x40, 0x20, 0x80, 0x40 | 0x80 | 0x20};
+// Touch mapping used until "Calibrate touch" is run, in TFT_eSPI's
+// calibration layout {x0, x range, y0, y range, flags}, for the portrait
+// (rotation 0) frame; other rotations are worked out from it. A typical
+// XPT2046 overlay reads about 300..3800 on each axis, raw X along the short
+// side and running against the panel's X. Exact edges don't matter for
+// left/middle/right thirds; only the axis and its direction do.
+constexpr uint16_t kTouchDefaultCal[5] = {300, 3500, 300, 3500, 0x08 | 0x02};
 constexpr bool kDefaultBgr = true;
 constexpr bool kDefaultInvert = false;
 constexpr int kPinBacklight = 27;  // TFT_BL, PWM dimmable
@@ -55,6 +62,8 @@ constexpr int kPinSdCs = 33, kPinSdSck = -1, kPinSdMiso = -1, kPinSdMosi = -1;
 constexpr bool kHasSd = false;
 // TFT_eSPI's ST7789_Rotation.h, without the colour-order bit.
 constexpr uint8_t kMadctl[4] = {0x00, 0x40 | 0x20, 0x40 | 0x80, 0x20 | 0x80};
+// Touch mapping used until "Calibrate touch" is run; see the E32R35T entry.
+constexpr uint16_t kTouchDefaultCal[5] = {300, 3500, 300, 3500, 0x08 | 0x02};
 constexpr bool kDefaultBgr = true;  // this board's ST7789 is BGR
 constexpr bool kDefaultInvert = false;
 constexpr int kPinBacklight = -1;  // backlight wired always on

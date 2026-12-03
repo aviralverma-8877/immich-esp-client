@@ -7,7 +7,8 @@
 
 namespace jpeg {
 
-// Polled between decoded blocks; return true to stop drawing early.
+// Polled between decoded blocks and while reading (at most every 20 ms);
+// return true to stop drawing early.
 using AbortFn = bool (*)();
 
 // Decodes a baseline or extended-sequential JPEG straight from `in` (no full-image buffer) and draws
@@ -26,9 +27,19 @@ bool draw(TFT_eSPI& tft, Stream& in, int len, bool fill, AbortFn abort, String& 
 // panel byte order, ready for pushImage() with swapBytes off.
 using RowSink = std::function<bool(int y, int rows, const uint16_t* px)>;
 
+// Why decode() stopped early.
+enum class Fault : uint8_t {
+  None,
+  Aborted,  // AbortFn fired
+  Input,    // the download stalled or closed early: worth trying again
+  Memory,   // no heap for the decoder: worth trying again
+  Output,   // the sink failed (e.g. the SD card)
+  Format,   // the whole reply arrived and is not a JPEG we can decode
+};
+
 // Like draw(), but scales to a scrW x scrH frame handed to `sink` instead of
 // the panel. Needs about scrW * 40 bytes of heap for one row of JPEG blocks.
 bool decode(Stream& in, int len, int scrW, int scrH, bool fill, AbortFn abort, const RowSink& sink, String& err,
-            bool& aborted);
+            Fault& fault);
 
 }  // namespace jpeg
