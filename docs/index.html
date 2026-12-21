@@ -76,8 +76,8 @@ footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
       <p class="specs">E32R35T / LCDWiki ESP32-32E, 320&times;480 ST7796 touch screen, microSD, LiPo charger</p>
       <ul>
         <li>Stores an album on the SD card and plays it with WiFi off</li>
-        <li>Deep-sleep power saver for running on a battery</li>
-        <li>Touch to change photos; BOOT for power</li>
+        <li>Stays online by default, even on battery</li>
+        <li>Tap to change photos. Press BOOT to toggle power saver.</li>
       </ul>
       <div class="go">
         <esp-web-install-button manifest="./manifest-e32r35t.json">
@@ -115,10 +115,12 @@ footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
   <h2>Battery and SD card (3.5" board)</h2>
   <ul>
     <li>With an <b>album</b> selected and a card fitted, each photo is downloaded once, resized for the screen and stored on the card. The slideshow keeps playing while the rest are stored.</li>
-    <li>Once the whole album is stored, WiFi turns off and the frame deep-sleeps between photos, waking only to show the next one from the card. The photo stays on screen while it sleeps.</li>
-    <li><b>Press BOOT</b> to bring the frame and its web page back online; press it again (or leave the page unused for a few minutes) to go back to power saver. While it sleeps, the web page shows "Frame disconnected".</li>
+    <li><b>The portal stays online by default.</b> Look for the IP address at the bottom right of the photo. On USB, a charge bar shows the battery level when available.</li>
+    <li>After a minute without portal activity, the frame can slow the CPU and let the WiFi radio sleep between beacons. You can still open the portal.</li>
+    <li>Once photos are on the card, press <b>BOOT</b> or choose <i>Power &rarr; Turn power saver on</i> in the portal. WiFi turns off and the frame sleeps between photos. The picture stays visible and touch controls still work.</li>
+    <li><b>To reopen the portal</b>, press BOOT once and wait for the address to appear. Power saver stays off until you turn it on again. It also starts off after a restart.</li>
     <li>The frame looks for album changes each time it starts and, if you choose, every few hours. Switching back to an album you showed before reuses the photos already on the card.</li>
-    <li>Below 5% battery it shows a charge-me screen and switches off; it starts again once the charger is connected.</li>
+    <li>If the frame shows a low battery and shuts down, connect the charger and press BOOT to start it again.</li>
     <li>The backlight uses most of the power: a lower <i>Screen brightness</i> in the portal makes the battery last much longer.</li>
   </ul>
 </section>
@@ -141,8 +143,8 @@ footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
     <tr><td>BTN2</td><td>Next photo; hold for 1.2 s to pause or resume. Swap the two under <i>Slideshow &rarr; Buttons</i> in the portal.</td></tr>
     <tr><td>Factory reset</td><td>Hold BTN1 + BTN2 for 3 s while powering on, or use <i>Device &rarr; Factory reset</i> in the portal.</td></tr>
     <tr><th colspan="2">Hosyond 3.5" display</th></tr>
-    <tr><td>Touch</td><td>Left third: previous. Middle: pause or resume. Right third: next. Run <i>Device &rarr; Calibrate touch</i> once; until then any tap means next.</td></tr>
-    <tr><td>BOOT press</td><td>In power saver: go online and show the address and battery. Online: back to power saver.</td></tr>
+    <tr><td>Touch</td><td>Tap the left third for the previous photo, the middle to pause or resume, or the right third for the next photo. If taps land in the wrong place, use <i>Device &rarr; Calibrate touch</i>.</td></tr>
+    <tr><td>BOOT press</td><td>Toggle power saver for a stored album. Turning it off brings the portal back online.</td></tr>
     <tr><td>BOOT double-tap</td><td>Show the battery level.</td></tr>
     <tr><td>BOOT hold 2 s</td><td>Shut down (screen off). Press BOOT once to start again.</td></tr>
     <tr><td>Factory reset</td><td><i>Device &rarr; Factory reset</i> in the portal.</td></tr>

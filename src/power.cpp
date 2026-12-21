@@ -62,8 +62,9 @@ uint32_t blDuty(uint8_t pct);
 
 bool ulpBacklightStart(uint8_t pct) {
   const gpio_num_t pin = (gpio_num_t)board::kPinBacklight;
-  const int bit = rtc_io_number_get(pin);
-  if (bit < 0) return false;
+  const int rtcPin = rtc_io_number_get(pin);
+  if (rtcPin < 0) return false;
+  const uint32_t bit = rtcPin;
   uint32_t on = kUlpPeriod * blDuty(pct) / 256;
   on = constrain(on, 20u, kUlpPeriod);
   const uint32_t off = kUlpPeriod - on;
@@ -82,25 +83,13 @@ bool ulpBacklightStart(uint8_t pct) {
       M_LABEL(2),
       I_HALT(),
   };
-  const ulp_insn_t full[] = {  // 100%: just on, still watching the stop word
-      M_LABEL(1),
-      I_MOVI(R3, kUlpStopWord),
-      I_LD(R0, R3, 0),
-      M_BGE(2, 1),
-      I_WR_REG(RTC_GPIO_OUT_W1TS_REG, RTC_GPIO_OUT_DATA_W1TS_S + bit, RTC_GPIO_OUT_DATA_W1TS_S + bit, 1),
-      I_DELAY((uint16_t)kUlpPeriod),
-      M_BX(1),
-      M_LABEL(2),
-      I_HALT(),
-  };
-  const bool isFull = off < 20;
-  size_t size = isFull ? sizeof(full) / sizeof(full[0]) : sizeof(pwm) / sizeof(pwm[0]);
+  size_t size = sizeof(pwm) / sizeof(pwm[0]);
 
   if (gBlReady) ledc_stop(kBlMode, kBlChannel, 1);
   rtc_gpio_init(pin);
   rtc_gpio_set_direction(pin, RTC_GPIO_MODE_OUTPUT_ONLY);
   rtc_gpio_set_level(pin, 1);
-  if (ulp_process_macros_and_load(0, isFull ? full : pwm, &size) != ESP_OK || ulp_run(0) != ESP_OK) {
+  if (ulp_process_macros_and_load(0, pwm, &size) != ESP_OK || ulp_run(0) != ESP_OK) {
     rtc_gpio_deinit(pin);
     return false;
   }
@@ -433,6 +422,11 @@ void releaseSleepHolds() {
     digitalWrite(pin, HIGH);
     gpio_hold_dis((gpio_num_t)pin);
   }
+  // Preload the awake level before releasing the full-brightness hold.
+  if (board::kHasBacklight && saverWake(gBoot) && !gUlpBacklight) {
+    pinMode(board::kPinBacklight, OUTPUT);
+    digitalWrite(board::kPinBacklight, HIGH);
+  }
   gpio_deep_sleep_hold_dis();
   for (int pin : board::kPinLedOff)
     if (pin >= 0) gpio_hold_dis((gpio_num_t)pin);
@@ -459,7 +453,8 @@ bool wokeFromShutdown() { return gBoot == Boot::FromShutdown; }
 
 void begin(uint8_t backlightPct) {
   gBacklight = constrain(backlightPct, 5, 100);
-  if (board::kHasBacklight && !gUlpBacklight) backlightBegin();
+  // A full-brightness saver wake already has a steady high output.
+  if (board::kHasBacklight && !gUlpBacklight && (!saverWake(gBoot) || gBacklight < 100)) backlightBegin();
   if (board::kHasBattery) {
     analogSetPinAttenuation(board::kPinBattery, ADC_11db);
     // A level before the first 5 s window, for the start-up battery check.
@@ -479,9 +474,8 @@ void noteSleepLevel() {
 }
 
 void takeBacklight() {
-  if (!gUlpBacklight) return;
-  ulpBacklightStop();
-  if (board::kHasBacklight) backlightBegin();
+  if (gUlpBacklight) ulpBacklightStop();
+  if (board::kHasBacklight && !gBlReady) backlightBegin();
 }
 
 void setBacklight(uint8_t pct) {
@@ -511,8 +505,9 @@ const char* stateName(BatteryState s) {
 }
 
 void saverSleep(uint32_t ms, bool touchWakes) {
-  if (board::kHasBacklight && !gUlpBacklight && !ulpBacklightStart(gBacklight)) {
-    // No ULP: hold the backlight fully on instead.
+  // At 100% there are no PWM edges. A held pin needs neither a running
+  // ULP nor its 8 MHz clock. Also use this fallback if PWM cannot start.
+  if (board::kHasBacklight && !gUlpBacklight && (gBacklight == 100 || !ulpBacklightStart(gBacklight))) {
     if (gBlReady) ledc_stop(kBlMode, kBlChannel, 1);
     holdOutput(board::kPinBacklight, HIGH);
   }
@@ -529,8 +524,9 @@ void saverSleep(uint32_t ms, bool touchWakes) {
   rtc_gpio_pullup_en(boot);
   rtc_gpio_pulldown_dis(boot);
   // A finger still down (or an unarmed controller) would wake it at once.
-  if (touchWakes && board::kPinTouchIrq >= 0 && digitalRead(board::kPinTouchIrq) == HIGH)
-    esp_sleep_enable_ext1_wakeup(1ULL << board::kPinTouchIrq, ESP_EXT1_WAKEUP_ALL_LOW);
+  const int irq = board::kPinTouchIrq;
+  if (touchWakes && irq >= 0 && digitalRead(irq) == HIGH)
+    esp_sleep_enable_ext1_wakeup(1ULL << max(0, irq), ESP_EXT1_WAKEUP_ALL_LOW);
   if (gUlpBacklight) {
     // The ULP keeps running in deep sleep as long as its domains stay powered.
     // (Its wake-up source would keep them on too, but can't be combined with

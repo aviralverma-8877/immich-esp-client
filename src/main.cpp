@@ -367,8 +367,7 @@ bool connectStation(const AppConfig& cfg, bool quiet = false) {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(cfg.hostname.c_str());
   WiFi.setAutoReconnect(true);
-  // No modem sleep: it slows downloads badly, and with an album on the card
-  // WiFi is switched off altogether as soon as the photos are stored.
+  // Start at full speed. Only the slideshow task changes the idle policy.
   WiFi.setSleep(false);
   WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 
@@ -1750,7 +1749,8 @@ bool saverWakeup(power::Boot boot) {
 // Loop body while the album plays from the SD card.
 void cacheLoop() {
   const bool connected = !gOffline && WiFi.status() == WL_CONNECTED;
-  allowSync(connected);
+  // The worker also schedules retries after a completed pass.
+  if (syncRunning() != connected) allowSync(connected);
   state::setCache(true, connected && !syncComplete());
   if (gListChanged) {  // the storing task has a new album list
     checkPlaylist();
@@ -2098,7 +2098,6 @@ void setup() {
   // 10 ms every time round, so the storing task still gets the core
   // whenever nothing is being drawn.
   vTaskPrioritySet(nullptr, kSlideshowPriority);
-  startSyncTask();
   // The frame claims its card the first time it sees it.
   const cache::Card card = cache::begin();
   if (card == cache::Card::NeedsFormat) {
@@ -2111,8 +2110,11 @@ void setup() {
   syncCacheState();
   gOnlineSince = millis();
 
-  if (saver && cacheUsable()) {
-    const bool user = saverWakeup(wake);  // sleeps again unless going online
+  // Skip the storing task and its TLS stack on a local photo wake.
+  const bool resumeAlbum = saver && cacheUsable();
+  const bool user = resumeAlbum && saverWakeup(wake);
+  startSyncTask();
+  if (resumeAlbum) {
     power::takeBacklight();
     goOnline(user);
     portal::begin(gApMode);
@@ -2153,8 +2155,29 @@ void setup() {
   }
 }
 
+#if defined(BOARD_E32R35T)
+// Keep the radio awake throughout album sync and portal sessions. Avoid
+// switching its power policy between individual transfers on either core.
+static void updateIdlePower() {
+  static bool slow = false;
+  const bool idle = gHaveShown && !gOffline && !gApMode && !gNoticeUntil &&
+                    (gPaused || (int32_t)(gNextAt - millis()) > 250) &&
+                    (!cache::isOpen() || syncComplete()) && !gHavePending &&
+                    since(portal::lastActivity()) > kPortalIdleMs && !portal::setupActive() &&
+                    config::version() == gCfgVersion && !inputBusy() && WiFi.status() == WL_CONNECTED;
+  if (idle == slow) return;
+  if (setCpuFrequencyMhz(idle ? 80 : F_CPU / 1000000UL)) {
+    WiFi.setSleep(idle);
+    slow = idle;
+  }
+}
+#endif
+
 void loop() {
   pollInputs();
+#if defined(BOARD_E32R35T)
+  updateIdlePower();
+#endif
   handleCommands();
   applyConfigChanges();
   updateOverlays();

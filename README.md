@@ -28,8 +28,11 @@ the album on the card and plays it from there:
   battery alike. **Press BOOT** (or Portal > *Power* > *Turn power saver on*)
   to turn it on: WiFi turns off and the chip deep-sleeps between photos. It wakes only to show the next
   photo from the card, about 1-2 s awake each time. The photo stays on screen
-  while it sleeps: the panel is never reset, and the ULP co-processor keeps
-  the backlight at the chosen brightness.
+  while it sleeps. At full brightness a held GPIO keeps the backlight on.
+  At lower brightness the ULP co-processor maintains the selected PWM duty.
+- While online, the E32R35T can idle at 80 MHz with WiFi modem sleep after
+  a minute of portal inactivity. Album sync and active portal sessions keep
+  full speed. The first request after idle may wait for a WiFi beacon.
 - With power saver off and the saved WiFi out of reach (or down for over a
   minute), the frame keeps playing the stored album and stays awake, trying
   the WiFi again every few minutes (2 min at first, up to 15). On battery
