@@ -2035,7 +2035,7 @@ void applyConfigChanges() {
                              next.order != gCfg.order || next.serverUrl != gCfg.serverUrl ||
                              next.apiKey != gCfg.apiKey || next.sdCache != gCfg.sdCache ||
                              next.matchOrientation != gCfg.matchOrientation ||
-                             (next.matchOrientation && next.rotation != gCfg.rotation);
+                             (next.matchOrientation && (next.rotation & 1) != (gCfg.rotation & 1));
   const bool lookChanged = next.fill != gCfg.fill || next.showDate != gCfg.showDate;
   const bool rotated = next.rotation != gCfg.rotation;
   const bool colorChanged = next.colorBgr != gCfg.colorBgr || next.colorInvert != gCfg.colorInvert;

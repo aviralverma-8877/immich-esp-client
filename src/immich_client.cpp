@@ -283,23 +283,11 @@ enum : int8_t { kShapeUnknown = 0, kShapeLandscape = 1, kShapePortrait = 2, kSha
 
 // The photo's shape as it is shown. Immich reports the displayed width and
 // height on the asset itself (already turned the right way up), so a portrait
-// photo reads taller than wide. Older servers only carry the sensor size under
-// exifInfo, where an EXIF orientation of 5-8 turns the image a quarter and so
-// swaps its width and height. A missing size leaves the shape unknown.
+// photo reads taller than wide. Every server at our 3.2+ floor carries these,
+// so a missing or zero size just leaves the shape unknown and the photo plays.
 int8_t shapeOf(JsonObjectConst asset) {
-  int w = asset["width"] | 0;
-  int h = asset["height"] | 0;
-  if (w <= 0 || h <= 0) {
-    JsonObjectConst exif = asset["exifInfo"];
-    w = exif["exifImageWidth"] | 0;
-    h = exif["exifImageHeight"] | 0;
-    const int o = atoi(exif["orientation"] | "1");  // EXIF 1-8; 5-8 rotate a quarter
-    if (o >= 5 && o <= 8) {
-      const int t = w;
-      w = h;
-      h = t;
-    }
-  }
+  const int w = asset["width"] | 0;
+  const int h = asset["height"] | 0;
   if (w <= 0 || h <= 0) return kShapeUnknown;
   if (w == h) return kShapeSquare;
   return w > h ? kShapeLandscape : kShapePortrait;
@@ -366,7 +354,6 @@ bool fetchRandom(const AppConfig& cfg, Asset* out, size_t max, size_t& count, St
   filter[0]["localDateTime"] = true;
   filter[0]["width"] = true;
   filter[0]["height"] = true;
-  filter[0]["exifInfo"] = true;  // older servers carry the size here instead
 
   JsonDocument doc;
   if (!postJson(cfg, "/search/random", body, filter, doc, err)) return false;
@@ -380,7 +367,14 @@ bool fetchRandom(const AppConfig& cfg, Asset* out, size_t max, size_t& count, St
 }
 
 bool fetchOrdered(const AppConfig& cfg, int& page, Asset* out, size_t max, size_t& count, String& err) {
-  for (int attempt = 0; attempt < 2; attempt++) {
+  // Immich has no orientation predicate, so with "match orientation" on a whole
+  // page can come back the wrong shape. Keep paging until the batch is full or
+  // the album has been scanned once, rather than giving up after a page or two
+  // and reporting a false "no photos". Cap the pages per call so the loop task,
+  // which holds the network lock around this, still yields to the portal.
+  const int kMaxPages = cfg.matchOrientation ? 8 : 2;
+  bool wrapped = false;
+  for (int fetched = 0; fetched < kMaxPages && count < max; fetched++) {
     JsonDocument body;
     body["page"] = page;
     body["size"] = max;
@@ -392,7 +386,6 @@ bool fetchOrdered(const AppConfig& cfg, int& page, Asset* out, size_t max, size_
     filter["assets"]["items"][0]["localDateTime"] = true;
     filter["assets"]["items"][0]["width"] = true;
     filter["assets"]["items"][0]["height"] = true;
-    filter["assets"]["items"][0]["exifInfo"] = true;  // older servers carry the size here instead
     filter["assets"]["nextPage"] = true;
 
     JsonDocument doc;
@@ -403,12 +396,18 @@ bool fetchOrdered(const AppConfig& cfg, int& page, Asset* out, size_t max, size_
       copyAsset(a, asset);
       if (orientationOk(cfg, asset)) out[count++] = asset;
     }
-    // nextPage is a numeric string, or null on the last page.
+    // nextPage is a numeric string, or null at the end of the album.
     const char* next = doc["assets"]["nextPage"] | (const char*)nullptr;
-    int nextPage = next ? atoi(next) : 1;
-    bool wrapped = page > 1 && count == 0;
-    page = nextPage > 0 ? nextPage : 1;
-    if (!wrapped) break;  // retry once from page 1 when we ran off the end
+    const int nextPage = next ? atoi(next) : 0;
+    if (nextPage > 0) {
+      page = nextPage;  // more to come: carry the cursor forward
+      continue;
+    }
+    // End of the album: wrap to the start so an ordered slideshow loops. Stop
+    // after one wrap so a source with no matching photo can't spin forever.
+    page = 1;
+    if (wrapped) break;
+    wrapped = true;
   }
   return true;
 }
@@ -515,7 +514,6 @@ bool listAssets(const AppConfig& cfg, const std::function<bool(const Asset&)>& e
         filter["assets"]["items"][0]["localDateTime"] = true;
         filter["assets"]["items"][0]["width"] = true;
         filter["assets"]["items"][0]["height"] = true;
-        filter["assets"]["items"][0]["exifInfo"] = true;  // older servers carry the size here instead
         filter["assets"]["nextPage"] = true;
         doc.clear();
         ok = postJson(cfg, "/search/metadata", body, filter, doc, err);
