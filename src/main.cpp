@@ -460,15 +460,13 @@ void showMessageOnce(const String& title, const String& l1 = "", const String& l
 }
 
 // ------------------------------------------------- power saver switch ----
-// Power saver is the user's choice, never automatic: off from power-on, BOOT
-// turns it on and the next BOOT turns it off. While it is off the frame stays
-// online with the portal up. In RTC memory, so it lasts through the deep
-// sleeps the saver takes. RTC memory is reset by any start that is not a
-// saver wake, though (and is lost entirely on a brownout), so the choice is
-// also mirrored to NVS: an error restart (crash, watchdog, brownout) during
-// a nightly album check then resumes saver instead of dropping to normal
-// mode, while a deliberate power-on, reboot or shutdown-wake starts off (see
-// setup()).
+// Power saver is the user's choice, never automatic: BOOT turns it on and the
+// next BOOT turns it off. While it is off the frame stays online with the
+// portal up. In RTC memory, so it lasts through the deep sleeps the saver
+// takes. It also sticks across every other restart until BOOT turns it off:
+// RTC memory is reset by any start that is not a saver wake (and lost entirely
+// on a brownout), so the choice is mirrored to NVS and restored on boot (see
+// setup()) whenever there is a stored album to play offline.
 RTC_DATA_ATTR bool gSaverOn = false;
 
 // Mirror of gSaverOn in NVS, under the one-shot "boot" namespace.
@@ -505,12 +503,6 @@ const char* resetReasonName(esp_reset_reason_t r) {
     case ESP_RST_SDIO:      return "SDIO";
     default:                return "unknown";
   }
-}
-// A restart the frame did not ask for: a crash, a watchdog or a brownout.
-// These keep power saver on; a clean power-on or deliberate reboot clears it.
-bool isErrorReset(esp_reset_reason_t r) {
-  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
-         r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
 }
 
 // The charge bar along the top while on USB. -1: not drawn.
@@ -2114,19 +2106,6 @@ void setup() {
     ui::begin(gCfg.rotation, gCfg.colorBgr, gCfg.colorInvert);
   }
   power::begin(gCfg.backlight);
-  // A saver deep-sleep wake keeps gSaverOn from RTC memory. Any other start
-  // lost it (RTC was reset), so restore the saved choice after an error
-  // restart (crash, watchdog, brownout) during a nightly album check; a clean
-  // power-on, reboot or shutdown-wake starts in normal mode (and clears the
-  // saved flag to match).
-  if (!saver) {
-    if (isErrorReset(resetReason) && board::kHasBattery && savedSaverFlag()) {
-      gSaverOn = true;
-      Serial.printf("[power] resuming power saver after an error restart (%s)\n", resetName);
-    } else {
-      setSaver(false);
-    }
-  }
   loadTouchCal(gCfg);
   // Too flat to run: the charge-me screen, then off. A saver wake-up wants a
   // second low reading first; a start (WiFi not on yet) reads true at once.
@@ -2173,6 +2152,16 @@ void setup() {
   }
   syncCacheState();
   gOnlineSince = millis();
+
+  // Power saver sticks across every restart until BOOT turns it off. A saver
+  // deep-sleep wake already has gSaverOn from RTC memory; any other start lost
+  // it, so restore the saved choice here, now the card is open to confirm
+  // there is a stored album to play offline. (No album: leave the saved flag
+  // for a later boot that can act on it.)
+  if (!saver) {
+    gSaverOn = board::kHasBattery && savedSaverFlag() && cacheUsable();
+    if (gSaverOn) Serial.printf("[power] resuming saved power saver (restart: %s)\n", resetName);
+  }
 
   // Skip the storing task and its TLS stack on a local photo wake.
   const bool resumeAlbum = saver && cacheUsable();
