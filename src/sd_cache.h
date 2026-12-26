@@ -50,10 +50,11 @@ struct Info {
 Info info();  // any task
 
 // Opens (creating as needed) the album's cache for a w x h screen.
-bool open(const String& albumId, int w, int h, bool fill);
+// `matchOrient` keeps a separate cache for the orientation-filtered subset.
+bool open(const String& albumId, int w, int h, bool fill, bool matchOrient);
 void close();
 bool isOpen();
-bool matches(const String& albumId, int w, int h, bool fill);
+bool matches(const String& albumId, int w, int h, bool fill, bool matchOrient);
 
 size_t count();
 bool has(size_t i);

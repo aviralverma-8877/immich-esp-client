@@ -279,10 +279,47 @@ bool postJson(const AppConfig& cfg, const String& path, const JsonDocument& body
   return true;
 }
 
+enum : int8_t { kShapeUnknown = 0, kShapeLandscape = 1, kShapePortrait = 2, kShapeSquare = 3 };
+
+// The photo's shape as it is shown. Immich reports the displayed width and
+// height on the asset itself (already turned the right way up), so a portrait
+// photo reads taller than wide. Older servers only carry the sensor size under
+// exifInfo, where an EXIF orientation of 5-8 turns the image a quarter and so
+// swaps its width and height. A missing size leaves the shape unknown.
+int8_t shapeOf(JsonObjectConst asset) {
+  int w = asset["width"] | 0;
+  int h = asset["height"] | 0;
+  if (w <= 0 || h <= 0) {
+    JsonObjectConst exif = asset["exifInfo"];
+    w = exif["exifImageWidth"] | 0;
+    h = exif["exifImageHeight"] | 0;
+    const int o = atoi(exif["orientation"] | "1");  // EXIF 1-8; 5-8 rotate a quarter
+    if (o >= 5 && o <= 8) {
+      const int t = w;
+      w = h;
+      h = t;
+    }
+  }
+  if (w <= 0 || h <= 0) return kShapeUnknown;
+  if (w == h) return kShapeSquare;
+  return w > h ? kShapeLandscape : kShapePortrait;
+}
+
+// With "match screen orientation" on, play only photos whose shape matches the
+// screen: landscape photos on a landscape screen, portrait on portrait. Square
+// photos and ones of unknown size always pass.
+bool orientationOk(const AppConfig& cfg, const Asset& a) {
+  if (!cfg.matchOrientation) return true;
+  if (a.shape == kShapeUnknown || a.shape == kShapeSquare) return true;
+  const bool screenLandscape = cfg.rotation & 1;  // 0/2 portrait, 1/3 landscape
+  return (a.shape == kShapeLandscape) == screenLandscape;
+}
+
 void copyAsset(JsonObjectConst src, Asset& dst) {
   strlcpy(dst.id, src["id"] | "", sizeof(dst.id));
   const char* when = src["localDateTime"] | "";
   strlcpy(dst.date, when, sizeof(dst.date));
+  dst.shape = shapeOf(src);
 }
 
 void addSourceFilter(const AppConfig& cfg, JsonDocument& body) {
@@ -327,12 +364,17 @@ bool fetchRandom(const AppConfig& cfg, Asset* out, size_t max, size_t& count, St
   JsonDocument filter;
   filter[0]["id"] = true;
   filter[0]["localDateTime"] = true;
+  filter[0]["width"] = true;
+  filter[0]["height"] = true;
+  filter[0]["exifInfo"] = true;  // older servers carry the size here instead
 
   JsonDocument doc;
   if (!postJson(cfg, "/search/random", body, filter, doc, err)) return false;
   for (JsonObjectConst a : doc.as<JsonArrayConst>()) {
     if (count >= max) break;
-    copyAsset(a, out[count++]);
+    Asset asset;
+    copyAsset(a, asset);
+    if (orientationOk(cfg, asset)) out[count++] = asset;
   }
   return true;
 }
@@ -348,13 +390,18 @@ bool fetchOrdered(const AppConfig& cfg, int& page, Asset* out, size_t max, size_
     JsonDocument filter;
     filter["assets"]["items"][0]["id"] = true;
     filter["assets"]["items"][0]["localDateTime"] = true;
+    filter["assets"]["items"][0]["width"] = true;
+    filter["assets"]["items"][0]["height"] = true;
+    filter["assets"]["items"][0]["exifInfo"] = true;  // older servers carry the size here instead
     filter["assets"]["nextPage"] = true;
 
     JsonDocument doc;
     if (!postJson(cfg, "/search/metadata", body, filter, doc, err)) return false;
     for (JsonObjectConst a : doc["assets"]["items"].as<JsonArrayConst>()) {
       if (count >= max) break;
-      copyAsset(a, out[count++]);
+      Asset asset;
+      copyAsset(a, asset);
+      if (orientationOk(cfg, asset)) out[count++] = asset;
     }
     // nextPage is a numeric string, or null on the last page.
     const char* next = doc["assets"]["nextPage"] | (const char*)nullptr;
@@ -466,6 +513,9 @@ bool listAssets(const AppConfig& cfg, const std::function<bool(const Asset&)>& e
         JsonDocument filter;
         filter["assets"]["items"][0]["id"] = true;
         filter["assets"]["items"][0]["localDateTime"] = true;
+        filter["assets"]["items"][0]["width"] = true;
+        filter["assets"]["items"][0]["height"] = true;
+        filter["assets"]["items"][0]["exifInfo"] = true;  // older servers carry the size here instead
         filter["assets"]["nextPage"] = true;
         doc.clear();
         ok = postJson(cfg, "/search/metadata", body, filter, doc, err);
@@ -492,6 +542,7 @@ bool listAssets(const AppConfig& cfg, const std::function<bool(const Asset&)>& e
       Asset asset;
       copyAsset(a, asset);
       if (strlen(asset.id) != 36) continue;
+      if (!orientationOk(cfg, asset)) continue;
       listed++;
       if (!each(asset)) return true;
     }

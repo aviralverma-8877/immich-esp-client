@@ -9,6 +9,7 @@
 struct Asset {
   char id[37];    // UUID
   char date[11];  // YYYY-MM-DD from localDateTime, may be empty
+  int8_t shape = 0;  // photo shape: 0 unknown, 1 landscape, 2 portrait, 3 square
 };
 
 namespace immich {

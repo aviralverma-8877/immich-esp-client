@@ -100,6 +100,10 @@ They build without `include/secrets.h` and write one image per board,
    page until the first has been idle (or its tab hidden) for 30 s.
 4. Choose what to show: all photos, an album, a person, a tag or favourites,
    plus order, interval, fit/fill and orientation (portrait by default).
+   *Only show photos matching the orientation* plays just the photos whose
+   shape suits the screen (landscape photos on a landscape screen, portrait on
+   portrait; square photos always play), so a portrait frame skips wide shots
+   and a landscape one skips tall ones.
 
 ## Controls
 

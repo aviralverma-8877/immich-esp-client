@@ -29,6 +29,7 @@ struct AppConfig {
   bool fill = false;  // false = fit (letterbox), true = fill (crop)
   bool showDate = false;
   uint8_t rotation = 0;  // TFT_eSPI rotation; 0/2 portrait, 1/3 landscape
+  bool matchOrientation = false;  // only play photos whose shape matches the screen orientation
   String transition = "random";  // fx::name() of an effect, "random" or "none"
   bool swapButtons = false;      // false: BTN1 previous, BTN2 next; true: the reverse
 

@@ -263,6 +263,7 @@ void handleGetConfig() {
   d["fill"] = c.fill;
   d["showDate"] = c.showDate;
   d["rotation"] = c.rotation;
+  d["matchOrientation"] = c.matchOrientation;
   d["transition"] = c.transition;
   d["swapButtons"] = c.swapButtons;
   d["colorBgr"] = c.colorBgr;
@@ -306,6 +307,7 @@ void handlePostConfig() {
   if (in["fill"].is<bool>()) c.fill = in["fill"];
   if (in["showDate"].is<bool>()) c.showDate = in["showDate"];
   if (in["rotation"].is<int>()) c.rotation = constrain(in["rotation"].as<int>(), 0, 3);
+  if (in["matchOrientation"].is<bool>()) c.matchOrientation = in["matchOrientation"];
   if (in["transition"].is<const char*>()) c.transition = in["transition"].as<String>();
   if (in["swapButtons"].is<bool>()) c.swapButtons = in["swapButtons"];
   if (in["colorBgr"].is<bool>()) c.colorBgr = in["colorBgr"];

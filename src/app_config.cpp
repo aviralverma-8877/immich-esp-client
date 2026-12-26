@@ -33,6 +33,7 @@ void toJson(const AppConfig& c, JsonDocument& d) {
   d["fill"] = c.fill;
   d["showDate"] = c.showDate;
   d["rotation"] = c.rotation;
+  d["matchOrientation"] = c.matchOrientation;
   d["transition"] = c.transition;
   d["swapButtons"] = c.swapButtons;
   d["colorBgr"] = c.colorBgr;
@@ -61,6 +62,7 @@ void fromJson(const JsonDocument& d, AppConfig& c) {
   c.fill = d["fill"] | c.fill;
   c.showDate = d["showDate"] | c.showDate;
   c.rotation = d["rotation"] | c.rotation;
+  c.matchOrientation = d["matchOrientation"] | c.matchOrientation;
   c.transition = d["transition"] | c.transition;
   c.swapButtons = d["swapButtons"] | c.swapButtons;
   c.colorBgr = d["colorBgr"] | c.colorBgr;

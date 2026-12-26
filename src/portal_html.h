@@ -237,6 +237,7 @@ a{color:var(--accent)}
 <div><label for="rotation">Orientation</label>
 <select id="rotation"><option value="0">Portrait</option><option value="2">Portrait (flipped)</option><option value="1">Landscape</option><option value="3">Landscape (flipped)</option></select></div>
 </div>
+<label class="check"><input id="matchOrientation" type="checkbox"> Only show photos matching the orientation (landscape photos on a landscape screen, portrait on portrait; square always)</label>
 <label for="transition">Transition</label>
 <select id="transition">
 <option value="random">Random</option><option value="none">None (draw while loading)</option>
@@ -341,7 +342,7 @@ function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','
 async function load(){
   cfg=await api('/api/config');
   $('source').value=cfg.source;$('order').value=cfg.order;$('interval').value=cfg.intervalSec;
-  $('fill').value=cfg.fill?'1':'0';$('rotation').value=String(cfg.rotation);$('showDate').checked=cfg.showDate;$('transition').value=cfg.transition||'random';$('swapButtons').value=cfg.swapButtons?'1':'0';
+  $('fill').value=cfg.fill?'1':'0';$('rotation').value=String(cfg.rotation);$('matchOrientation').checked=cfg.matchOrientation;$('showDate').checked=cfg.showDate;$('transition').value=cfg.transition||'random';$('swapButtons').value=cfg.swapButtons?'1':'0';
   $('colorBgr').value=cfg.colorBgr?'1':'0';$('colorInvert').value=cfg.colorInvert?'1':'0';
   $('powerSec').hidden=false;$('blRow').hidden=!cfg.hasBacklight;$('sdRow').hidden=!cfg.hasSd;$('offBtn').hidden=!cfg.hasSd;$('fmtBtn').hidden=!cfg.hasSd;
   $('backlight').value=cfg.backlight;$('blVal').textContent=cfg.backlight+'%';
@@ -381,7 +382,7 @@ async function save(part){
   const b={},msg={show:'showMsg',immich:'immichMsg',wifi:'wifiMsg',device:'devMsg'}[part];
   if(part==='show'){
     const t=$('source').value;b.source=t;b.order=$('order').value;b.intervalSec=parseInt($('interval').value)||30;
-    b.fill=$('fill').value==='1';b.rotation=parseInt($('rotation').value);b.showDate=$('showDate').checked;b.transition=$('transition').value;b.swapButtons=$('swapButtons').value==='1';
+    b.fill=$('fill').value==='1';b.rotation=parseInt($('rotation').value);b.matchOrientation=$('matchOrientation').checked;b.showDate=$('showDate').checked;b.transition=$('transition').value;b.swapButtons=$('swapButtons').value==='1';
     if(['album','person','tag'].includes(t)){
       const o=$('item').selectedOptions[0];
       if(!o||!o.value){note(msg,'Pick an item from the list first',false);return;}

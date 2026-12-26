@@ -660,7 +660,8 @@ bool pickFresh(Asset& out, bool quiet) {
       return false;
     }
     if (gQueueLen == 0) {
-      state::setError("No photos found for this selection");
+      state::setError(gCfg.matchOrientation ? "No photos match the screen orientation"
+                                            : "No photos found for this selection");
       if (!quiet) {
         showWaiting();
         gNextAt = millis() + kRetryAfterErrorMs * 2;
@@ -878,9 +879,9 @@ void syncCacheState() {
     state::setCache(false, false);
     return;
   }
-  if (cache::matches(gCfg.sourceId, tft.width(), tft.height(), gCfg.fill)) return;
+  if (cache::matches(gCfg.sourceId, tft.width(), tft.height(), gCfg.fill, gCfg.matchOrientation)) return;
   stopSync();
-  if (cache::open(gCfg.sourceId, tft.width(), tft.height(), gCfg.fill)) {
+  if (cache::open(gCfg.sourceId, tft.width(), tft.height(), gCfg.fill, gCfg.matchOrientation)) {
     checkPlaylist();
     restartSync();
   }
@@ -2032,7 +2033,9 @@ void applyConfigChanges() {
 
   const bool sourceChanged = next.source != gCfg.source || next.sourceId != gCfg.sourceId ||
                              next.order != gCfg.order || next.serverUrl != gCfg.serverUrl ||
-                             next.apiKey != gCfg.apiKey || next.sdCache != gCfg.sdCache;
+                             next.apiKey != gCfg.apiKey || next.sdCache != gCfg.sdCache ||
+                             next.matchOrientation != gCfg.matchOrientation ||
+                             (next.matchOrientation && next.rotation != gCfg.rotation);
   const bool lookChanged = next.fill != gCfg.fill || next.showDate != gCfg.showDate;
   const bool rotated = next.rotation != gCfg.rotation;
   const bool colorChanged = next.colorBgr != gCfg.colorBgr || next.colorInvert != gCfg.colorInvert;

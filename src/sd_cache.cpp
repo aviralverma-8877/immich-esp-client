@@ -41,6 +41,7 @@ bool gOpen = false;
 String gAlbumId, gAlbumDir, gGeomDir;
 int gW = 0, gH = 0;
 bool gFill = false;
+bool gMatchOrient = false;
 File gIndex;
 volatile size_t gCount = 0;
 uint32_t gIndexCrc = 0;
@@ -343,22 +344,23 @@ Info info() {
   return i;
 }
 
-bool matches(const String& albumId, int w, int h, bool fill) {
+bool matches(const String& albumId, int w, int h, bool fill, bool matchOrient) {
   Lock l;
-  return gOpen && albumId == gAlbumId && w == gW && h == gH && fill == gFill;
+  return gOpen && albumId == gAlbumId && w == gW && h == gH && fill == gFill && matchOrient == gMatchOrient;
 }
 
-bool open(const String& albumId, int w, int h, bool fill) {
+bool open(const String& albumId, int w, int h, bool fill, bool matchOrient) {
   if (!gMounted || albumId.length() != 36) return false;
   Lock l;
-  if (matches(albumId, w, h, fill)) return true;
+  if (matches(albumId, w, h, fill, matchOrient)) return true;
   close();
   gAlbumId = albumId;
   gW = w;
   gH = h;
   gFill = fill;
+  gMatchOrient = matchOrient;
   gAlbumDir = String(kRoot) + "/" + albumId;
-  gGeomDir = gAlbumDir + "/" + String(w) + "x" + String(h) + (fill ? "c" : "f");
+  gGeomDir = gAlbumDir + "/" + String(w) + "x" + String(h) + (fill ? "c" : "f") + (matchOrient ? "o" : "");
   mkdirs(gGeomDir);
   removeIfThere(gGeomDir + "/part.tmp");  // a download cut short by a reset
   loadIndex();
