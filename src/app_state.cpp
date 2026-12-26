@@ -83,4 +83,9 @@ void setCache(bool cacheMode, bool syncing) {
   gStatus.syncing = syncing;
 }
 
+void setResetReason(const String& reason) {
+  Guard g;
+  gStatus.resetReason = reason;
+}
+
 }  // namespace state

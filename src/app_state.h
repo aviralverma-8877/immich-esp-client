@@ -28,6 +28,7 @@ struct Status {
   bool nextReady = false;  // the next photo is decoded and waiting
   bool cacheMode = false;  // the album plays from the SD card
   bool syncing = false;    // photos are still being stored on the card
+  String resetReason;      // why the chip last started (crash, watchdog, power-on...)
 };
 
 void begin();
@@ -48,5 +49,6 @@ void countSkipped();
 void setLoading(bool loading);
 void setNextReady(bool ready);
 void setCache(bool cacheMode, bool syncing);
+void setResetReason(const String& reason);
 
 }  // namespace state

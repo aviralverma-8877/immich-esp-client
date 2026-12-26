@@ -357,6 +357,7 @@ void handleStatus() {
   d["nextReady"] = s.nextReady;
   d["serverUrl"] = c.serverUrl;
   d["uptime"] = millis() / 1000;
+  d["resetReason"] = s.resetReason;
   if (board::kHasBattery) {
     const power::Battery b = power::battery();
     JsonObject bat = d["battery"].to<JsonObject>();

@@ -520,7 +520,7 @@ async function status(){
         (d.total?'<div class="meter"><span style="width:'+(d.cached/d.total*100).toFixed(1)+'%"></span></div>':'')]);
     }}
   if(s.battery){const b=s.battery;rows.push(['Battery',b.state==='none'?'none fitted (on USB power)':(b.percent!=null?b.percent+'% &middot; ':'')+b.volts.toFixed(2)+' V &middot; '+esc(b.state)]);}
-  rows.push(['Device','fw '+esc(s.version)+' &middot; heap '+Math.round(s.freeHeap/1024)+' KB (min '+Math.round(s.minFreeHeap/1024)+')']);
+  rows.push(['Device','fw '+esc(s.version)+' &middot; heap '+Math.round(s.freeHeap/1024)+' KB (min '+Math.round(s.minFreeHeap/1024)+')'+(s.resetReason?' &middot; last restart: '+esc(s.resetReason):'')]);
   $('status').innerHTML=rows.map(r=>'<span>'+r[0]+'</span><span>'+r[1]+'</span>').join('');
   thumb(s);
   $('pauseBtn').innerHTML=s.paused?'&#9654;&#10073;':'&#10073;&#10073;';

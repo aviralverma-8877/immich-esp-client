@@ -16,6 +16,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_system.h>
 #include <rom/crc.h>
 #include <sys/time.h>
 
@@ -462,8 +463,55 @@ void showMessageOnce(const String& title, const String& l1 = "", const String& l
 // Power saver is the user's choice, never automatic: off from power-on, BOOT
 // turns it on and the next BOOT turns it off. While it is off the frame stays
 // online with the portal up. In RTC memory, so it lasts through the deep
-// sleeps the saver takes; setup() clears it on any other start.
+// sleeps the saver takes. RTC memory is reset by any start that is not a
+// saver wake, though (and is lost entirely on a brownout), so the choice is
+// also mirrored to NVS: an error restart (crash, watchdog, brownout) during
+// a nightly album check then resumes saver instead of dropping to normal
+// mode, while a deliberate power-on, reboot or shutdown-wake starts off (see
+// setup()).
 RTC_DATA_ATTR bool gSaverOn = false;
+
+// Mirror of gSaverOn in NVS, under the one-shot "boot" namespace.
+void saveSaverFlag(bool on) {
+  Preferences p;
+  p.begin("boot", false);
+  p.putBool("saver", on);
+  p.end();
+}
+bool savedSaverFlag() {
+  Preferences p;
+  p.begin("boot", true);
+  const bool on = p.getBool("saver", false);
+  p.end();
+  return on;
+}
+// Change the power-saver state and keep the RTC flag and NVS in step.
+void setSaver(bool on) {
+  gSaverOn = on;
+  saveSaverFlag(on);
+}
+
+const char* resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "power-on";
+    case ESP_RST_EXT:       return "external reset";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_PANIC:     return "crash (panic)";
+    case ESP_RST_INT_WDT:   return "interrupt watchdog";
+    case ESP_RST_TASK_WDT:  return "task watchdog";
+    case ESP_RST_WDT:       return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "unknown";
+  }
+}
+// A restart the frame did not ask for: a crash, a watchdog or a brownout.
+// These keep power saver on; a clean power-on or deliberate reboot clears it.
+bool isErrorReset(esp_reset_reason_t r) {
+  return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+         r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
+}
 
 // The charge bar along the top while on USB. -1: not drawn.
 int gChargeBarPct = -1;
@@ -1542,7 +1590,7 @@ void enterSaver(const char* why = "power saver (BOOT)") {
     return;
   }
   Serial.println("[power] power saver on");
-  gSaverOn = true;
+  setSaver(true);
   if (gApMode) {
     WiFi.softAPdisconnect(true);
     gApMode = false;
@@ -1564,7 +1612,7 @@ void enterSaver(const char* why = "power saver (BOOT)") {
 // BOOT with power saver on: off again, and online with the portal for good.
 void leaveSaver() {
   Serial.println("[power] power saver off");
-  gSaverOn = false;
+  setSaver(false);
   goOnline(true);  // already online (an album check): just says where
 }
 
@@ -1729,7 +1777,7 @@ bool saverWakeup(power::Boot boot) {
     if (gWakePress == WakePress::Hold) shutdownNow();
     if (gWakePress == WakePress::Tap) {
       Serial.println("[power] power saver off");
-      gSaverOn = false;
+      setSaver(false);
       return true;
     }
     showBatteryNotice();
@@ -2028,10 +2076,13 @@ void setup() {
   power::releaseSleepHolds();
   const power::Boot wake = power::bootReason();
   const bool saver = power::saverWake(wake);
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  const char* const resetName = resetReasonName(resetReason);
   Serial.begin(115200);
   static const char* const kWhy[] = {"", " (woken by BOOT)", " (saver: next photo)", " (saver: BOOT)",
                                      " (saver: touch)"};
-  Serial.printf("[boot] Immich Frame %s on %s%s\n", FW_VERSION, board::kName, kWhy[(int)wake]);
+  Serial.printf("[boot] Immich Frame %s on %s%s, restart: %s\n", FW_VERSION, board::kName, kWhy[(int)wake],
+                resetName);
 
   pinMode(board::kPinSdCs, OUTPUT);
   digitalWrite(board::kPinSdCs, HIGH);
@@ -2053,6 +2104,7 @@ void setup() {
   config::begin();
   state::begin();
   immich::begin();
+  state::setResetReason(resetName);
   gCfg = config::get();
   gCfgVersion = config::version();
 
@@ -2062,7 +2114,19 @@ void setup() {
     ui::begin(gCfg.rotation, gCfg.colorBgr, gCfg.colorInvert);
   }
   power::begin(gCfg.backlight);
-  if (!saver) gSaverOn = false;  // power-on, reset or shutdown wake-up: power saver starts off
+  // A saver deep-sleep wake keeps gSaverOn from RTC memory. Any other start
+  // lost it (RTC was reset), so restore the saved choice after an error
+  // restart (crash, watchdog, brownout) during a nightly album check; a clean
+  // power-on, reboot or shutdown-wake starts in normal mode (and clears the
+  // saved flag to match).
+  if (!saver) {
+    if (isErrorReset(resetReason) && board::kHasBattery && savedSaverFlag()) {
+      gSaverOn = true;
+      Serial.printf("[power] resuming power saver after an error restart (%s)\n", resetName);
+    } else {
+      setSaver(false);
+    }
+  }
   loadTouchCal(gCfg);
   // Too flat to run: the charge-me screen, then off. A saver wake-up wants a
   // second low reading first; a start (WiFi not on yet) reads true at once.
@@ -2122,7 +2186,7 @@ void setup() {
   }
   if (saver) {  // card gone: start normally, and the saver can't play without it
     power::takeBacklight();
-    gSaverOn = false;
+    setSaver(false);
   }
 
   bool startOffline = false;
