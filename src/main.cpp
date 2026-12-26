@@ -17,6 +17,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_system.h>
+#include <esp_wifi.h>
 #include <rom/crc.h>
 #include <sys/time.h>
 
@@ -381,6 +382,13 @@ bool connectStation(const AppConfig& cfg, bool quiet = false) {
   const bool ok = WiFi.status() == WL_CONNECTED;
   Serial.printf("[wifi] %s %s\n", cfg.wifiSsid.c_str(),
                 ok ? ("connected, " + WiFi.localIP().toString()).c_str() : "connect failed");
+#if defined(BOARD_E32R35T)
+  // A photo frame sits in one place, so the signal at connect time is
+  // representative. On a strong link, cap TX power to trim the 180-240 mA
+  // transmit peaks during sync; on a weak link keep full power, since a low
+  // level there just causes retransmits that cost more energy than they save.
+  if (ok) esp_wifi_set_max_tx_power(WiFi.RSSI() > -60 ? 44 : 78);  // ~11 vs ~19.5 dBm
+#endif
   return ok;
 }
 
@@ -2223,7 +2231,11 @@ static void updateIdlePower() {
                     config::version() == gCfgVersion && !inputBusy() && WiFi.status() == WL_CONNECTED;
   if (idle == slow) return;
   if (setCpuFrequencyMhz(idle ? 80 : F_CPU / 1000000UL)) {
-    WiFi.setSleep(idle);
+    // MIN_MODEM (wake every beacon) not MAX_MODEM: MAX_MODEM sleeps through a
+    // whole DTIM group, which on a long-DTIM AP left the portal unreachable
+    // for several seconds on the first request after idle -- the opposite of
+    // what non-saver mode is for. The extra idle saving was not worth it.
+    WiFi.setSleep(idle ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
     slow = idle;
   }
 }

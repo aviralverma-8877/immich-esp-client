@@ -20,7 +20,9 @@ namespace {
 
 constexpr const char* kRoot = "/frame";
 constexpr const char* kMarker = "/.immich-frame";
-constexpr uint32_t kSpiHz = 20000000;
+constexpr uint32_t kSpiHzFast = 40000000;  // most microSD cards read reliably at 40 MHz
+constexpr uint32_t kSpiHzSafe = 20000000;  // fall back here for cards that will not
+uint32_t gSpiHz = kSpiHzFast;              // resolved at mount, reused by the format path
 constexpr size_t kRec = 48;           // 36 id, space, 10 date, newline
 constexpr size_t kMaxAssets = 8000;   // ~2.4 GB of frames at 320x480
 constexpr uint32_t kHaveMagic = 0x31564148;  // "HAV1"
@@ -123,7 +125,15 @@ bool mount() {
     gSpiReady = true;
     releaseCard();
   }
-  gMounted = SD.begin(board::kPinSdCs, gSpi, kSpiHz, "/sd", 6, false);
+  gMounted = SD.begin(board::kPinSdCs, gSpi, gSpiHz, "/sd", 6, false);
+  if (!gMounted && gSpiHz != kSpiHzSafe) {
+    // A card that will not train at the faster clock: drop to the safe rate
+    // and try once more before giving up. gSpiHz sticks, so the format path
+    // and any later mount use whatever rate actually worked.
+    gSpiHz = kSpiHzSafe;
+    releaseCard();
+    gMounted = SD.begin(board::kPinSdCs, gSpi, gSpiHz, "/sd", 6, false);
+  }
   return gMounted;
 }
 
@@ -277,7 +287,7 @@ Card begin() {
     return Card::NeedsFormat;  // a card the frame has never used: initial setup
   }
   // Not mountable: an empty slot, a card for initial setup, or one to leave alone.
-  const uint8_t pdrv = sdcard_init(board::kPinSdCs, &gSpi, kSpiHz);
+  const uint8_t pdrv = sdcard_init(board::kPinSdCs, &gSpi, gSpiHz);
   if (pdrv == 0xFF) return Card::None;
   const bool present = !(disk_initialize(pdrv) & STA_NOINIT);
   const Sector0 kind = present ? probeSector0(pdrv) : Sector0::Unsure;
@@ -303,7 +313,7 @@ bool format() {
     gSpi.begin(board::kPinSdSck, board::kPinSdMiso, board::kPinSdMosi, board::kPinSdCs);
     gSpiReady = true;
   }
-  const uint8_t pdrv = sdcard_init(board::kPinSdCs, &gSpi, kSpiHz);
+  const uint8_t pdrv = sdcard_init(board::kPinSdCs, &gSpi, gSpiHz);
   if (pdrv == 0xFF) return false;
   const char drv[3] = {(char)('0' + pdrv), ':', 0};
   // A big work buffer makes this seconds rather than a minute on a 32 GB card.

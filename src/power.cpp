@@ -24,8 +24,8 @@ constexpr uint32_t kBlFreq = 20000;  // above hearing; 8-bit at 20 kHz fits the 
 bool gBlInSleep = false;            // the PWM survives light sleep
 bool gBlReady = false;
 
-constexpr uint32_t kSampleMs = 100;
-constexpr int kWindowSamples = 50;   // one averaged reading every 5 s awake
+constexpr uint32_t kSampleMs = 250;  // slower poll: fewer core-0 wake-ups, same cadence
+constexpr int kWindowSamples = 20;   // one averaged reading every 5 s awake
 constexpr int kHistory = 36;         // 36 readings for the trend
 constexpr int kNoBatteryJitterMv = 150;  // charger hunting with no cell fitted (~190 mV seen)
 constexpr int kNoBatteryMv = 4300;
